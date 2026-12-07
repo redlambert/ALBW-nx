@@ -79,7 +79,13 @@ for p in py /c/Windows/py.exe python3 python; do
     fi
 done
 [ -n "$PY" ] || fail "Python 3 not found. Install it from python.org (tick 'Add python.exe to PATH'), then reopen this terminal"
-"$PY" -c "import capstone" > /dev/null 2>&1 || fail "capstone not installed. In PowerShell run: py -3 -m pip install capstone"
+# The Windows launcher (py) follows a script's first line ("#!/usr/bin/env python3"), which in MSYS2
+# finds MSYS2's own Python instead of the one with capstone; -3 makes it take Windows Python 3.
+PYA=""
+case "$(basename "$PY")" in py|py.exe) PYA="-3" ;; esac
+pyrun() { "$PY" $PYA "$@"; }
+pyrun -c "import capstone" > /dev/null 2>&1 || fail "capstone not installed. In PowerShell run: py -3 -m pip install capstone"
+echo "    Python: $(pyrun -c 'import sys; print(sys.executable)')"
 
 # ---- inputs ----------------------------------------------------------------------------------
 echo "[3/8] Checking the game files and the kit"
@@ -92,7 +98,7 @@ if [ -f "$DUMP" ]; then
         echo "    game code already taken from the dump"
     else
         echo "    taking the game code from the dump"
-        "$PY" tools/extract_3ds.py --code-only "$(win_path "$DUMP")" "$B/extract" || fail "extract_3ds.py could not use the dump (see above)"
+        pyrun tools/extract_3ds.py --code-only "$(win_path "$DUMP")" "$B/extract" || fail "extract_3ds.py could not use the dump (see above)"
         echo "$SIG" > "$B/extract/dump.sig"
     fi
 elif [ -d "$DUMP" ]; then
@@ -116,8 +122,8 @@ else
     echo "[4/8] Translating the game code to C (a few minutes)"
     rm -rf "$B/gen" "$B/nxobj"
     mkdir -p "$B/gen" "$B/nxobj"
-    "$PY" tools/gen/discover.py "$B/extract" "$B/extract/functions.csv" > "$B/discover.log" 2>&1 || fail "discover.py failed (see $B/discover.log)"
-    "$PY" tools/gen/generate.py "$B/extract" "$B/extract/functions.csv" "$B/gen" $EXTRA > "$B/generate.log" 2>&1 || fail "generate.py failed (see $B/generate.log)"
+    pyrun tools/gen/discover.py "$B/extract" "$B/extract/functions.csv" > "$B/discover.log" 2>&1 || fail "discover.py failed (see $B/discover.log)"
+    pyrun tools/gen/generate.py "$B/extract" "$B/extract/functions.csv" "$B/gen" $EXTRA > "$B/generate.log" 2>&1 || fail "generate.py failed (see $B/generate.log)"
     echo "$STAMP" > "$B/stamp"
 fi
 
@@ -150,7 +156,7 @@ xargs -a "$B/todo.txt" -P "$JOBS" -I{} sh -c '
 
 # ---- the runtime (the port's own code and shaders) -------------------------------------------
 echo "[6/8] Building the runtime"
-"$PY" tools/switch/mkshaders.py runtime "$B" || fail "the renderer's shaders did not compile (see above)"
+pyrun tools/switch/mkshaders.py runtime "$B" || fail "the renderer's shaders did not compile (see above)"
 CFLAGS="-O2 $ARCH -ffunction-sections -fdata-sections -fno-strict-aliasing -ffp-contract=off -Wall -Wno-unused -Wno-format-truncation -D__SWITCH__ -DMSR_FN_PROF -I$DEVKITPRO/libnx/include -Iruntime/cpu -Iruntime/os -Iruntime/gpu -I$B/nxout"
 RT="cpu/dispatch.c cpu/native.c os/log.c os/mem.c os/svc.c os/kernel.c os/boot.c os/hle_apt.c os/hle_hid_gsp.c os/hle_fs_cfg.c os/sched.c os/hle_dsp.c os/dsp_audio.c os/audio_stretch.c gpu/pica_cmd.c gpu/pica_shader.c gpu/sw_raster.c gpu/sw_light.c gpu/frame_plan.c gpu/capture.c gpu/vsgen.c gpu/fs_straight.c gpu/eye_reuse.c gpu/dk/dk_pica.c switch/port_menu.c switch/albw_ui.c switch/main_nx.c"
 rm -f "$B/rt_failed.txt"
@@ -166,7 +172,7 @@ aarch64-none-elf-g++ $CFLAGS -fno-exceptions -fno-rtti -Iruntime/gpu/dk -c runti
 echo "[7/8] Shader pack"
 if [ -n "$OFFICIAL" ]; then
     [ -f "$OFFICIAL" ] || fail "not found: $3"
-    "$PY" - "$(win_path "$OFFICIAL")" "$B/shaders.pack" "$B/fs.bin" <<'PY'
+    pyrun - "$(win_path "$OFFICIAL")" "$B/shaders.pack" "$B/fs.bin" <<'PY'
 import struct
 import sys
 
