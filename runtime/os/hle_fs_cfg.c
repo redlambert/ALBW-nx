@@ -13,6 +13,9 @@
 #else
 #include <unistd.h>
 #endif
+#ifdef __SWITCH__
+#include <fcntl.h>
+#endif
 #include "hle.h"
 #include "msr_log.h"
 
@@ -59,6 +62,7 @@ typedef struct {
     int writable;
     int romfs;  // test17: the game's RomFS (its reads may be kept in memory)
     int refs;   // file sessions on it (OpenLinkFile adds one)
+    int fd;     // 0.5.1: the RomFS opened again without stdio's buffer, for large reads (-1: none)
 } HostFile;
 
 #define MAX_FILES 64
@@ -102,6 +106,7 @@ static int add_file(FILE* fp, u64 base, int writable) {
             g_files[k].writable = writable;
             g_files[k].romfs = 0;
             g_files[k].refs = 1;
+            g_files[k].fd = -1;
             return k;
         }
     fclose(fp);
@@ -261,6 +266,13 @@ static int open_romfs(void) {
     }
     int k = add_file(fp, 0x1000, 0);
     if (k > 0) g_files[k].romfs = 1;
+#ifdef __SWITCH__
+    // 0.5.1: run003's loading hitches read 949 KB in 70 ms and 2715 KB in 112 ms, about 40 us per KB
+    // whatever the size: a buffered FILE reads a large request through its small buffer, one SD
+    // card request per buffer's worth. Large reads go through this unbuffered handle instead, one
+    // request each; small ones keep the FILE (and the test17 cache).
+    if (k > 0) g_files[k].fd = open(path, O_RDONLY);
+#endif
     return k;
 }
 
@@ -324,6 +336,13 @@ static void rc_put(FILE* fp, u64 at, u32 len, const u8* src) {
     g_rc_bytes += len;
 }
 void msr_fs_cache_stats(unsigned long long* hits, unsigned long long* misses, unsigned* bytes) { *hits = g_rc_hits; *misses = g_rc_misses; *bytes = g_rc_bytes; }
+// 0.5.1: the large RomFS reads made through the unbuffered handle (count, bytes, time), per report
+static unsigned g_big_reads;
+static unsigned long long g_big_bytes, g_big_ns;
+void msr_fs_big_stats(unsigned* reads, unsigned* kb, unsigned* ms) {
+    *reads = g_big_reads; *kb = (unsigned)(g_big_bytes >> 10); *ms = (unsigned)(g_big_ns / 1000000ull);
+    g_big_reads = 0; g_big_bytes = 0; g_big_ns = 0;
+}
 
 static int fs_file(Ipc* q, KObject* o) {
     HostFile* f = &g_files[o->addr];
@@ -339,8 +358,25 @@ static int fs_file(Ipc* q, KObject* o) {
             RcEnt* e = cacheable ? rc_find(0, f->base + off, want) : 0;
             if (e) { memcpy(g_mem + dst, e->data, want); got = want; e->age = ++g_rc_clock; g_rc_hits++; }
             else {
-                seek64(f->fp, f->base + off);
-                got = (u32)fread(g_mem + dst, 1, want, f->fp);
+                int direct = 0;
+#ifdef __SWITCH__
+                if (f->fd >= 0 && want > RC_MAX_READ && lseek(f->fd, (off_t)(f->base + off), SEEK_SET) >= 0) {
+                    direct = 1;
+                    unsigned long long t0 = msr_now_ns();
+                    while (got < want) {
+                        ssize_t n = read(f->fd, g_mem + dst + got, want - got);
+                        if (n <= 0) break;
+                        got += (u32)n;
+                    }
+                    g_big_reads++;
+                    g_big_bytes += got;
+                    g_big_ns += msr_now_ns() - t0;
+                }
+#endif
+                if (!direct) {
+                    seek64(f->fp, f->base + off);
+                    got = (u32)fread(g_mem + dst, 1, want, f->fp);
+                }
                 if (cacheable) { g_rc_misses++; if (got == want) rc_put(0, f->base + off, want, g_mem + dst); }
             }
             { extern void (*pica_invalidate_hook)(u32, u32); if (pica_invalidate_hook) pica_invalidate_hook(dst, got); }
@@ -394,7 +430,14 @@ static int fs_file(Ipc* q, KObject* o) {
         return 1;
     }
     case 0x0808:  // Close
-        if (f->fp && --f->refs <= 0) { fclose(f->fp); f->fp = 0; }   // the game closes the handle itself
+        if (f->fp && --f->refs <= 0) {
+            fclose(f->fp);
+            f->fp = 0;
+#ifdef __SWITCH__
+            if (f->fd >= 0) close(f->fd);
+#endif
+            f->fd = -1;
+        }   // the game closes the handle itself
         ipc_reply(q, 0, 0);
         return 1;
     case 0x080C: {  // OpenLinkFile: a second session on the same open file (ALBW, its save files)

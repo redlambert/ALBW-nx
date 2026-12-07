@@ -4,6 +4,11 @@ decrypted cartridge dump of The Legend of Zelda: A Link Between Worlds (USA), wi
 
     python extract_3ds.py "Legend of Zelda, The - A Link Between Worlds (USA) (En,Fr,Es).3ds" out_folder
 
+With --code-only only code.bin, exheader.bin and layout.json are written (tools/switch/local_build.sh
+uses this: the build needs the game's code, not its 700 MB RomFS):
+
+    python extract_3ds.py --code-only "<dump>.cci" out_folder
+
 The dump must be decrypted (the NCCH "NoCrypto" flag set), as GodMode9 makes them with the
 "decrypt" option. The files written are checked against the ones the port was made from.
 """
@@ -61,10 +66,13 @@ def blz_decompress(data):
 
 
 def main():
-    if len(sys.argv) != 3:
+    args = sys.argv[1:]
+    code_only = '--code-only' in args
+    args = [a for a in args if a != '--code-only']
+    if len(args) != 2:
         print(__doc__)
         sys.exit(1)
-    rom, out_dir = sys.argv[1], sys.argv[2]
+    rom, out_dir = args[0], args[1]
     os.makedirs(out_dir, exist_ok=True)
     with open(rom, 'rb') as f:
         ncsd = f.read(0x200)
@@ -117,6 +125,16 @@ def main():
         for name, data in files.items():
             with open(os.path.join(out_dir, name), 'wb') as o:
                 o.write(data)
+
+        if code_only:
+            ok = True
+            for name, data in files.items():
+                good = hashlib.sha256(data).hexdigest() == EXPECTED[name]
+                ok = ok and good
+                print('%-13s %s' % (name, 'checks out' if good else 'DIFFERENT from the supported USA cartridge'))
+            if not ok:
+                fail('this is not the supported version of the game (USA cartridge)')
+            return
 
         # romfs.bin: the RomFS as it is on the cartridge
         print('copying the RomFS (%d MB)...' % (romfs_size * MEDIA >> 20))

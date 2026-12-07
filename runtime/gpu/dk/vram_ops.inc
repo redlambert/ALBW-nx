@@ -53,20 +53,22 @@ uint px_from_bits(uint e, uint fmt) {
     if (fmt == 3u) return pack4(x5((h >> 11u) & 31u), x6((h >> 5u) & 63u), x5(h & 31u), 255u);
     return pack4(((h >> 12u) & 15u) * 17u, ((h >> 8u) & 15u) * 17u, ((h >> 4u) & 15u) * 17u, (h & 15u) * 17u);
 }
-uint px_read(uint a, uint fmt) {
-    if (fmt == 0u) return pack4(ld8(a + 3u), ld8(a + 2u), ld8(a + 1u), ld8(a));
-    if (fmt == 1u) return pack4(ld8(a + 2u), ld8(a + 1u), ld8(a), 255u);
-    uint h = ld16(a);
-    if (fmt == 2u) return pack4(x5((h >> 11u) & 31u), x5((h >> 6u) & 31u), x5((h >> 1u) & 31u), (h & 1u) != 0u ? 255u : 0u);
-    if (fmt == 3u) return pack4(x5((h >> 11u) & 31u), x6((h >> 5u) & 63u), x5(h & 31u), 255u);
-    return pack4(((h >> 12u) & 15u) * 17u, ((h >> 8u) & 15u) * 17u, ((h >> 4u) & 15u) * 17u, (h & 15u) * 17u);
+// 0.5.1 (from MSR-nx 0.8.2's idea): the bytes of one pixel of n bytes (2, 3 or 4) at a, low byte
+// first, from the one or two words holding them, instead of a load per byte.
+uint ldpx(uint a, uint n) {
+    uint w = a >> 2u, s = (a & 3u) * 8u;
+    uint v = LDW(w) >> s;
+    if (s + n * 8u > 32u) v |= LDW(w + 1u) << (32u - s);   // s > 0 here
+    return n == 4u ? v : v & ((1u << (n * 8u)) - 1u);
 }
+uint px_read(uint a, uint fmt) { return px_from_bits(ldpx(a, fb_bpp(fmt)), fmt); }
 
 // Render target and texture color formats as dk_pica.c decode_color_px widens them (truncating).
 uint px_decode(uint a, uint fmt) {
-    if (fmt == 0u) return pack4(ld8(a + 3u), ld8(a + 2u), ld8(a + 1u), ld8(a));
-    if (fmt == 1u) return pack4(ld8(a + 2u), ld8(a + 1u), ld8(a), 255u);
-    uint h = ld16(a);
+    uint e = ldpx(a, fb_bpp(fmt));   // 0.5.1: one or two word loads (ldpx)
+    if (fmt == 0u) return pack4(ch(e, 3u), ch(e, 2u), ch(e, 1u), ch(e, 0u));
+    if (fmt == 1u) return pack4(ch(e, 2u), ch(e, 1u), ch(e, 0u), 255u);
+    uint h = e & 0xFFFFu;
     if (fmt == 2u) return pack4(((h >> 11u) & 31u) * 255u / 31u, ((h >> 6u) & 31u) * 255u / 31u, ((h >> 1u) & 31u) * 255u / 31u, (h & 1u) * 255u);
     if (fmt == 3u) return pack4(((h >> 11u) & 31u) * 255u / 31u, ((h >> 5u) & 63u) * 255u / 63u, (h & 31u) * 255u / 31u, 255u);
     return pack4((h >> 12u) * 17u, ((h >> 8u) & 15u) * 17u, ((h >> 4u) & 15u) * 17u, (h & 15u) * 17u);
@@ -249,7 +251,9 @@ void k_store(uint gid) {
     uint m0 = gid * 4u;
     if (m0 >= w * h) return;
     uint word = (addr + m0 * bpp) >> 2u, nwords = bpp;
-    group_load(word, nwords);
+    // 0.5.1: the four pixels set every byte of the group (w * h is a multiple of 64), so VRAM is not
+    // read first
+    g_w0 = 0u; g_w1 = 0u; g_w2 = 0u; g_w3 = 0u;
     for (uint k = 0u; k < 4u; k++) {
         uint m = m0 + k, tile = m >> 6u, tiles_x = w / 8u;
         uint tr = udiv(tile, tiles_x);

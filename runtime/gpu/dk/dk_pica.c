@@ -123,6 +123,7 @@ static int g_xlate_mode = 1;
 static unsigned g_gx_serial;
 typedef struct {
     int valid, scale; unsigned sv, valv, lutv, progv, gxs;
+    unsigned kruns;   // 0.5.1: g_kernel_runs after the draw (a kernel in between binds its own descriptors)
     u32 cva, dva, W, H;   // the targets as the registers name them (eye reuse redirects them directly)
     Surf* cs, *ds; DkImage* tex[3]; u32 doff, islot[4], sslot[4];
     DkShader const* sh[2]; int ez; u64 state_hash;
@@ -285,13 +286,29 @@ void dkr_set_draw_opts(int shared_desc, int state_cache) {
     g_x.valid = 0;   // Option A: a kept translation does not outlive a setting change
     g_desc_shared = shared_desc; g_state_cache = state_cache;
 }
-#define DESC_N 4096
+// 0.5.1, from Alec's MSR-nx fork (0.8.3 to 0.8.5): one large set bound once a command list. Image
+// slots are used once, in order (no search: the old pool looked through up to 4096 entries per
+// texture unit per draw), and come round again only after the GPU is done with them. They are in
+// DESC_SEGS parts: moving to the next part submits the work so far (its fence marks when the part
+// left behind is free; deko3d clears the descriptor cache at the start of the next submitted work)
+// and waits only if the part coming up is still in use. The old pool started over with flush(1),
+// the GPU idle, each time it filled (MSR-nx 0.8.4: a 35 to 112 ms wait every few seconds).
+// Samplers are kept by content in a hash table and never move.
+#define DESC_IMG_N 65536
+#define DESC_SMP_N 4096
+#define SMP_TAB 8192
+#define DESC_SEGS 4
+#define DESC_SEG_N (DESC_IMG_N / DESC_SEGS)
 static DkMemBlock g_desc_mem;
-static u32 g_desc_img_n, g_desc_smp_n;
-static u64 g_desc_img_hash[DESC_N], g_desc_smp_hash[DESC_N];
-static int g_desc_bound;      // the shared pool is bound in this command list
-static int g_desc_reset;      // the pool was reset: invalidate the GPU's descriptor caches first
-static int g_desc_inval;      // new slots were written: invalidate before the next texture bind
+static u8* g_desc_cpu;
+static u32 g_desc_img_pos, g_desc_seg, g_desc_seg_end = DESC_SEG_N, g_smp_n;
+static DkFence g_desc_seg_fence[DESC_SEGS];
+static int g_desc_seg_pending[DESC_SEGS];
+static u8 g_smp_shadow[DESC_SMP_N][sizeof(DkSamplerDescriptor)];
+static u16 g_smp_tab[SMP_TAB];   // sampler slot + 1, by content hash
+static unsigned g_desc_wraps, g_desc_seg_waits;
+static int g_desc_bound;      // the shared set is bound in this command list
+static int g_desc_inval;      // a new sampler slot was written: invalidate before the next texture bind
 // switch-test10: an image the draws sample was written (a texture or render target upload, the
 // lighting tables, a draw into another render target). With per-draw descriptor sets the rebinding
 // made the GPU wait and drop its texture caches on every draw, which hid the missing wait; with the
@@ -299,6 +316,15 @@ static int g_desc_inval;      // new slots were written: invalidate before the n
 // lost letters from frame to frame). The next draw now waits for that write first.
 static int g_tex_written;
 static unsigned g_tex_waits;   // per report
+// 0.5.1: kept draw states (Draw state Translated) that found something changed since the draw they
+// copy, per report: a texture (looked up again), the color values pushed to the pixel shader, and
+// waits for a texture write before a draw that did not bind its textures again
+static unsigned g_tex_changes;   // textures decoded or uploaded again (any draw)
+static unsigned g_kept_tex_moved, g_kept_fs_moved, g_kept_waits, g_kept_kernel;
+void dkr_kept_stats(unsigned out[4]) {
+    out[0] = g_kept_tex_moved; out[1] = g_kept_kernel; out[2] = g_kept_fs_moved; out[3] = g_kept_waits;
+    g_kept_tex_moved = g_kept_kernel = g_kept_fs_moved = g_kept_waits = 0;
+}
 static int g_state_valid;     // the cached state below matches what this command list last bound
 static unsigned g_desc_written, g_state_pushes_skipped, g_state_binds_skipped;
 static u64 hash_bytes(const void* p, size_t n) {
@@ -405,12 +431,14 @@ static int ts_kind_of(int k) {
 }
 // kernel() with its two storage buffers given (test12's pictures): b0 is Vram (LDW, STW), b1 Out.
 static void kernel_ex(int k, const u32 q[16], u32 n, const DkImage* src, const DkImage* dst, DkGpuAddr b0, u32 n0, DkGpuAddr b1, u32 n1);
+static unsigned g_kernel_runs;   // 0.5.1: a kernel binds its own descriptor set, so a kept draw state may not follow one
 static void kernel(int k, const u32 q[16], u32 n, const DkImage* src, const DkImage* dst) {
     kernel_ex(k, q, n, src, dst, g_vram_gpu, VRAM_SIZE, k == K_DUMP ? g_rb_gpu : g_vram_gpu, k == K_DUMP ? RB_SIZE : VRAM_SIZE);
 }
 static void kernel_ex(int k, const u32 q[16], u32 n, const DkImage* src, const DkImage* dst, DkGpuAddr b0, u32 n0, DkGpuAddr b1, u32 n1) {
     if (!n) return;
     g_vram_ops[k]++;
+    g_kernel_runs++;
     ts_mark(TS_V_WAIT);
     gpu_barrier();   // what earlier draws and kernels wrote is visible
     ts_mark(ts_kind_of(k));
@@ -1040,6 +1068,7 @@ static DkImage* tex_get(u32 paddr, u32 fmt, u32 w, u32 h) {
         hit->checked_frame = g_frame;
         u32 q[16] = {v - VRAM_BASE, w, h, fmt};
         kernel(K_TEXDECODE, q, w * h, 0, &hit->img);
+        g_tex_changes++;
         return &hit->img;
     }
     if (hit && hit->checked_frame == g_frame) return &hit->img;
@@ -1072,6 +1101,7 @@ static DkImage* tex_get(u32 paddr, u32 fmt, u32 w, u32 h) {
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &iv, &r, 0);
     GPU_WORK();
     g_tex_written = 1;
+    g_tex_changes++;
     return &hit->img;
 }
 
@@ -1156,6 +1186,54 @@ static void dyn_next_segment(void) {
     g_dyn_pos = g_dyn_seg * DYN_SEG;
     g_program_uploaded = ~0u;   // the program copy lived in the segment left behind
 }
+
+// ---- the shared descriptor set (0.5.1, see DESC_IMG_N) ------------------------------------------
+// Room for n more image slots in this part, or move to the next part (a flush: called where a draw
+// may flush, before its slots are written).
+static void desc_reserve(u32 n) {
+    if (g_desc_img_pos + n <= g_desc_seg_end) return;
+    flush(0);
+    g_desc_seg_fence[g_desc_seg] = g_last_fence;
+    g_desc_seg_pending[g_desc_seg] = 1;
+    g_desc_seg = (g_desc_seg + 1) % DESC_SEGS;
+    if (g_desc_seg_pending[g_desc_seg]) {
+        u64 t0 = armGetSystemTick();
+        dkFenceWait(&g_desc_seg_fence[g_desc_seg], -1);
+        u64 ns = armTicksToNs(armGetSystemTick() - t0);
+        if (ns > 1000000ull) { g_desc_seg_waits++; msr_receipt("descriptors: waited %.2f ms for the GPU to finish with a part of the slots", ns / 1e6); }
+        g_desc_seg_pending[g_desc_seg] = 0;
+    }
+    g_desc_img_pos = g_desc_seg * DESC_SEG_N;
+    g_desc_seg_end = g_desc_img_pos + DESC_SEG_N;
+    g_desc_wraps++;
+    g_desc_inval = 1;   // slots used before: no line of them kept in the descriptor cache
+}
+static u32 desc_img_put(const DkImageDescriptor* d) {
+    memcpy(g_desc_cpu + g_desc_img_pos * sizeof(DkImageDescriptor), d, sizeof *d);
+    return g_desc_img_pos++;
+}
+// The sampler's slot, kept by content; -1 when the table is full (the draw then binds a set of its own).
+static int desc_smp_get(const DkSamplerDescriptor* d) {
+    const u8* b = (const u8*)d;
+    u32 h = 2166136261u;
+    for (u32 k = 0; k < sizeof *d; k++) h = (h ^ b[k]) * 16777619u;
+    for (u32 p = h % SMP_TAB, tries = 0; tries < SMP_TAB; p = (p + 1) % SMP_TAB, tries++) {
+        u16 e = g_smp_tab[p];
+        if (!e) {
+            if (g_smp_n >= DESC_SMP_N) return -1;
+            u32 i = g_smp_n++;
+            memcpy(g_smp_shadow[i], d, sizeof *d);
+            memcpy(g_desc_cpu + DESC_IMG_N * sizeof(DkImageDescriptor) + i * sizeof(DkSamplerDescriptor), d, sizeof *d);
+            g_smp_tab[p] = (u16)(i + 1);
+            g_desc_inval = 1;   // the descriptor cache may hold this slot's line from before it was written
+            g_desc_written++;
+            return (int)i;
+        }
+        if (!memcmp(g_smp_shadow[e - 1], d, sizeof *d)) return e - 1;
+    }
+    return -1;
+}
+void dkr_set_stats(unsigned* wraps, unsigned* waits) { *wraps = g_desc_wraps; *waits = g_desc_seg_waits; g_desc_wraps = g_desc_seg_waits = 0; }
 
 // ---- state mapping ---------------------------------------------------------------------------------
 
@@ -1378,6 +1456,7 @@ static int dk_draw(int indexed) {
     int fast = eligible && g_xlate_mode == 1;
     // the values (textures, combiner constants, lights) too: then nothing is derived again
     int vals_same = fast && g_x.valv == pica_value_version;
+    if (vals_same && g_x.kruns != g_kernel_runs) { vals_same = 0; g_kept_kernel++; }   // 0.5.1, see Xlate.kruns
 
     // ---- phase A: everything that may flush (surface and texture uploads, readbacks)
     Surf* cs = 0, *ds = 0;
@@ -1385,7 +1464,25 @@ static int dk_draw(int indexed) {
     int full_a = !fast;
     if (fast) {
         cs = g_x.cs; ds = g_x.ds;
-        if (vals_same) { tex[0] = g_x.tex[0]; tex[1] = g_x.tex[1]; tex[2] = g_x.tex[2]; }
+        if (vals_same) {
+            // 0.5.1 (Alec's run002: pieces of text lines blank for one frame, gone with Draw state Full
+            // or State uploads Every draw): a kept draw state used its textures without looking them
+            // up, so a texture whose VRAM or memory had changed since (or a render target stored to
+            // VRAM for it) was drawn from the old copy. The lookup is cheap when nothing changed; when
+            // something did, the draw is bound again like one with new values.
+            unsigned f0 = g_flushes, c0 = g_tex_changes, k0 = g_kernel_runs;
+            int moved = 0;
+            for (int u = 0; u < 3; u++) {
+                tex[u] = 0;
+                if ((r[0x80] >> u) & 1) {
+                    u32 dim = r[k_texregs[u][1]];
+                    tex[u] = tex_get(r[k_texregs[u][3]] << 3, r[k_texregs[u][4]] & 0xF, (dim >> 16) & 0x7FF, dim & 0x7FF);
+                }
+                if (tex[u] != g_x.tex[u]) moved = 1;
+            }
+            if (g_flushes != f0) { fast = 0; vals_same = 0; full_a = 1; }
+            else if (moved || g_tex_changes != c0 || g_kernel_runs != k0) { vals_same = 0; g_kept_tex_moved++; }
+        }
         else {   // the same structure with new values: only the textures are looked up again
             unsigned f0 = g_flushes;
             for (int u = 0; u < 3; u++) {
@@ -1499,28 +1596,22 @@ static int dk_draw(int indexed) {
 
     u32 islot[4] = {0, 1, 2, 3}, sslot[4] = {0, 1, 2, 3};
     if (vals_same) { memcpy(islot, g_x.islot, sizeof islot); memcpy(sslot, g_x.sslot, sizeof sslot); }
-    else if (shared) {   // the shared pool: a slot per distinct descriptor
-        if (g_desc_img_n + 4 > DESC_N || g_desc_smp_n + 4 > DESC_N) {   // full: start over once the GPU is idle
-            flush(1);
-            g_desc_img_n = g_desc_smp_n = 0;
-            g_desc_reset = 1;
-        }
-        unsigned written0 = g_desc_written;
-        DkImageDescriptor* ipool = (DkImageDescriptor*)dkMemBlockGetCpuAddr(g_desc_mem);
-        DkSamplerDescriptor* spool = (DkSamplerDescriptor*)(ipool + DESC_N);
+    else if (shared) {   // the shared set: the next 4 image slots, samplers by content (0.5.1, see DESC_IMG_N)
+        desc_reserve(4);
         for (int u = 0; u < 4; u++) {
-            u64 hi = hash_bytes(&idesc[u], sizeof idesc[u]), hs = hash_bytes(&sdesc[u], sizeof sdesc[u]);
-            u32 k;
-            for (k = 0; k < g_desc_img_n && !(g_desc_img_hash[k] == hi && !memcmp(&ipool[k], &idesc[u], sizeof idesc[u])); k++) {}
-            if (k == g_desc_img_n) { ipool[k] = idesc[u]; g_desc_img_hash[k] = hi; g_desc_img_n++; g_desc_written++; }
-            islot[u] = k;
-            for (k = 0; k < g_desc_smp_n && !(g_desc_smp_hash[k] == hs && !memcmp(&spool[k], &sdesc[u], sizeof sdesc[u])); k++) {}
-            if (k == g_desc_smp_n) { spool[k] = sdesc[u]; g_desc_smp_hash[k] = hs; g_desc_smp_n++; g_desc_written++; }
-            sslot[u] = k;
+            int sl = desc_smp_get(&sdesc[u]);
+            if (sl < 0) {   // the sampler table is full (never seen): start it over with the GPU idle
+                flush(1);
+                memset(g_smp_tab, 0, sizeof g_smp_tab);
+                g_smp_n = 0;
+                msr_receipt("descriptors: the sampler table was full and started over");
+                u = -1;
+                continue;
+            }
+            sslot[u] = (u32)sl;
         }
-        // a slot written now: the GPU's descriptor caches may hold that line from before (review of
-        // test6), so they are invalidated before this draw's textures are bound
-        if (g_desc_written != written0) g_desc_inval = 1;
+        for (int u = 0; u < 4; u++) islot[u] = desc_img_put(&idesc[u]);
+        g_desc_written += 4;
     }
 
     PH(2);
@@ -1593,9 +1684,12 @@ static int dk_draw(int indexed) {
     if (cache && !memcmp(last_vs, &vs, sizeof vs)) g_state_pushes_skipped++;
     else { dkCmdBufPushConstants(g_cmd, ubo, VS_UBO_SIZE, 0, sizeof vs, &vs); memcpy(last_vs, &vs, sizeof vs); }
     struct { u32 regs[352]; float depth[4]; } fs;
-    if (!vals_same) {
     memcpy(fs.regs, r + 0x80, sizeof fs.regs);
     fs.depth[0] = pica_f24(r[0x4D]); fs.depth[1] = pica_f24(r[0x4E]); fs.depth[2] = (r[0x6D] & 1) ? 0.f : 1.f; fs.depth[3] = 0;
+    // 0.5.1: a kept draw state whose pixel shader values are not the ones last sent (a register the
+    // value version missed) is bound again like a draw with new values, and counted
+    if (vals_same && memcmp(last_fs, &fs, sizeof fs)) { vals_same = 0; g_kept_fs_moved++; }
+    if (!vals_same) {
     if (cache && !memcmp(last_fs, &fs, sizeof fs)) g_state_pushes_skipped++;
     else {
         dkCmdBufPushConstants(g_cmd, ubo + VS_UBO_SIZE, FS_UBO_SIZE, 0, sizeof fs, &fs); memcpy(last_fs, &fs, sizeof fs);
@@ -1618,6 +1712,13 @@ static int dk_draw(int indexed) {
     DkShader const* sh[2] = {0, 0};
     int ez = 0;
     u64 state_hash = 0;
+    // 0.5.1: a kept draw state binds nothing, so the wait that binding the textures again brought
+    // (see g_tex_written) is made here when an image was written since
+    if (vals_same && g_tex_written) {
+        dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        g_tex_written = 0;
+        g_kept_waits++;
+    }
     if (!vals_same) {   // descriptors and textures bound (new values, or a full derivation)
     if (shared && g_tex_written) {   // see g_tex_written
         dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
@@ -1625,18 +1726,18 @@ static int dk_draw(int indexed) {
         g_tex_waits++;
     }
     if (shared) {
-        if (g_desc_reset) { g_desc_reset = 0; g_desc_bound = 0; g_desc_inval = 1; }
         if (g_desc_inval) { dkCmdBufBarrier(g_cmd, DkBarrier_None, DkInvalidateFlags_Descriptors); g_desc_inval = 0; }
         if (!g_desc_bound) {
             DkGpuAddr pool = dkMemBlockGetGpuAddr(g_desc_mem);
-            dkCmdBufBindImageDescriptorSet(g_cmd, pool, DESC_N);
-            dkCmdBufBindSamplerDescriptorSet(g_cmd, pool + DESC_N * sizeof(DkImageDescriptor), DESC_N);
+            dkCmdBufBindImageDescriptorSet(g_cmd, pool, DESC_IMG_N);
+            dkCmdBufBindSamplerDescriptorSet(g_cmd, pool + DESC_IMG_N * sizeof(DkImageDescriptor), DESC_SMP_N);
             g_desc_bound = 1;
         }
     } else {
         dkCmdBufBindImageDescriptorSet(g_cmd, g_dyn_gpu + doff, 4);
         dkCmdBufBindSamplerDescriptorSet(g_cmd, g_dyn_gpu + doff + 4 * sizeof(DkImageDescriptor), 4);
         g_desc_bound = 0;
+        g_tex_written = 0;   // binding a set of its own waits for what came before (see g_tex_written)
     }
     DkResHandle th[4];
     for (int u = 0; u < 4; u++) th[u] = dkMakeTextureHandle(islot[u], sslot[u]);
@@ -1722,6 +1823,7 @@ static int dk_draw(int indexed) {
         memcpy(g_x.islot, islot, sizeof islot); memcpy(g_x.sslot, sslot, sizeof sslot);
         g_x.sh[0] = sh[0]; g_x.sh[1] = sh[1]; g_x.ez = ez; g_x.state_hash = state_hash;
     }
+    g_x.kruns = g_kernel_runs;
     PH(5);
     u32 mode = (r[0x25E] >> 8) & 3;
     DkPrimitive prim = mode == 1 ? DkPrimitive_TriangleStrip : mode == 2 ? DkPrimitive_TriangleFan : DkPrimitive_Triangles;
@@ -2804,9 +2906,10 @@ void dkr_init(DkDevice dev, DkQueue q, Mutex* qlock) {
     dkMemBlockMakerDefaults(&mm, dev, 0x2000);
     mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
     g_ubo = dkMemBlockCreate(&mm);
-    dkMemBlockMakerDefaults(&mm, dev, (DESC_N * (sizeof(DkImageDescriptor) + sizeof(DkSamplerDescriptor)) + 0xFFF) & ~0xFFFu);
+    dkMemBlockMakerDefaults(&mm, dev, (DESC_IMG_N * sizeof(DkImageDescriptor) + DESC_SMP_N * sizeof(DkSamplerDescriptor) + 0xFFF) & ~0xFFFu);
     mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
     g_desc_mem = dkMemBlockCreate(&mm);
+    if (g_desc_mem) g_desc_cpu = (u8*)dkMemBlockGetCpuAddr(g_desc_mem);
 
     dkMemBlockMakerDefaults(&mm, dev, IMG_SIZE);
     mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;

@@ -86,7 +86,8 @@ static DkDevice g_dev;
 static DkQueue g_queue;
 static DkSwapchain g_swap;
 static DkMemBlock g_fb_mem, g_cmd_mem, g_tex_mem, g_up_mem, g_panel_mem, g_fps_mem;
-static DkImage g_fb[2], g_scr[2], g_panel_img, g_fps_img;
+static DkImage g_fb[3], g_scr[2], g_panel_img, g_fps_img;
+static int g_swap_n;   // screen buffers in the swapchain now: 2, or 3 (port menu "Screen buffers")
 // single-screen HUD: its shaders, a uniform block, and the bottom screen's descriptors
 static DkMemBlock g_hud_code, g_hud_data;
 static DkMemBlock g_yellow_mem;
@@ -98,6 +99,21 @@ static DkCmdBuf g_cmd;
 static u32* g_upload;   // CPU-visible staging: top 400x240 then bottom 320x240, RGBA8
 static Mutex g_qlock;   // the game's renderer and the presenter share the queue
 void dkr_init(DkDevice dev, DkQueue q, Mutex* qlock);
+
+// 0.5.1, from Alec's MSR-nx fork (0.8.7): the swapchain with n screen buffers (2 or 3). With 2, a
+// picture that misses a screen refresh by a little leaves the GPU waiting for the next one; a third
+// lets it start the next picture meanwhile (one more frame of delay). Remade when the menu setting
+// changes: the queue must be idle first, so it is called with g_qlock held or before the game starts.
+static void swap_make(int n) {
+    if (n == g_swap_n) return;
+    if (g_swap) { dkQueueWaitIdle(g_queue); dkSwapchainDestroy(g_swap); g_swap = 0; }
+    DkImage const* list[3] = {&g_fb[0], &g_fb[1], &g_fb[2]};
+    DkSwapchainMaker sm;
+    dkSwapchainMakerDefaults(&sm, g_dev, nwindowGetDefault(), list, (u32)n);
+    g_swap = dkSwapchainCreate(&sm);
+    g_swap_n = n;
+    msr_receipt("display: %d screen buffers", n);
+}
 
 static void display_init(void) {
     DkDeviceMaker dm;
@@ -116,14 +132,11 @@ static void display_init(void) {
     u32 fsz = (u32)dkImageLayoutGetSize(&fbl), falign = dkImageLayoutGetAlignment(&fbl);
     fsz = (fsz + falign - 1) & ~(falign - 1);
     DkMemBlockMaker mm;
-    dkMemBlockMakerDefaults(&mm, g_dev, (2 * fsz + 0xFFFF) & ~0xFFFFu);
+    dkMemBlockMakerDefaults(&mm, g_dev, (3 * fsz + 0xFFFF) & ~0xFFFFu);   // room for 3 (Screen buffers)
     mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
     g_fb_mem = dkMemBlockCreate(&mm);
-    DkImage const* list[2];
-    for (int k = 0; k < 2; k++) { dkImageInitialize(&g_fb[k], &fbl, g_fb_mem, k * fsz); list[k] = &g_fb[k]; }
-    DkSwapchainMaker sm;
-    dkSwapchainMakerDefaults(&sm, g_dev, nwindowGetDefault(), list, 2);
-    g_swap = dkSwapchainCreate(&sm);
+    for (int k = 0; k < 3; k++) dkImageInitialize(&g_fb[k], &fbl, g_fb_mem, k * fsz);
+    swap_make(2 + g_set.buffers);
 
     // the two screen images, sources for the scaled blits
     DkImageLayout sl[2];
@@ -408,6 +421,7 @@ static void present(void) {
     if (fresh && !done1) convert_screen(1, g_upload + 400 * 240, 1);
     u64 pa0 = armTicksToNs(armGetSystemTick());
     mutexLock(&g_qlock);
+    swap_make(2 + g_set.buffers);   // the menu setting changed
     int slot = dkQueueAcquireImage(g_queue, g_swap);
     mutexUnlock(&g_qlock);
     g_present_acquire_ns += armTicksToNs(armGetSystemTick()) - pa0;
@@ -1041,6 +1055,21 @@ int main(int argc, char** argv) {
                                 g_gpu_test_mode == 0 ? "off" : g_gpu_test_mode == 1 ? "skip draws" : "flat pixels", dw, ps, bsk);
                     unsigned dkr_tex_wait_stat(void);
                     msr_receipt("  shared bindings: %u waits for a texture or render target write before a draw", dkr_tex_wait_stat());
+                    {
+                        void dkr_kept_stats(unsigned out[4]);
+                        unsigned ks[4];
+                        dkr_kept_stats(ks);
+                        msr_receipt("  kept draw states bound again: %u found a texture changed, %u followed a VRAM job, %u found new pixel shader values; %u waited for an image write",
+                                    ks[0], ks[1], ks[2], ks[3]);
+                        void dkr_set_stats(unsigned* wraps, unsigned* waits);
+                        unsigned dw, dwt;
+                        dkr_set_stats(&dw, &dwt);
+                        msr_receipt("  shared set: moved to the next part of its slots %u times, %u of them waited over 1 ms", dw, dwt);
+                        void msr_fs_big_stats(unsigned* reads, unsigned* kb, unsigned* ms);
+                        unsigned br, bkb, bms;
+                        msr_fs_big_stats(&br, &bkb, &bms);
+                        if (br) msr_receipt("  large file reads (unbuffered): %u, %u KB in %u ms", br, bkb, bms);
+                    }
                 }
                 {   // switch-test5: where waits went
                     u64 dkr_qlock_stat(void);

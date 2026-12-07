@@ -53,7 +53,7 @@ static const char* sw_name(u64 b) {
     return "(none)";
 }
 
-enum { ROW_LAYOUT, ROW_MINIMAP, ROW_PAUSE, ROW_SCALE, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_DESC, ROW_STATE, ROW_SKIP, ROW_GPUTEST, ROW_COPIES, ROW_SCREENS, ROW_XLATE, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
+enum { ROW_LAYOUT, ROW_MINIMAP, ROW_PAUSE, ROW_SCALE, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_BUFFERS, ROW_DESC, ROW_STATE, ROW_SKIP, ROW_GPUTEST, ROW_COPIES, ROW_SCREENS, ROW_XLATE, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
 
 // ---- clocks -----------------------------------------------------------------------------------------
 // The clocks the system had when the port first changed one, put back when the port exits.
@@ -127,7 +127,7 @@ static void save(void) {
     // written in place: the SD card cannot rename over an existing file (learned on MPH-nx)
     FILE* f = fopen(g_path, "w");
     if (!f) return;
-    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw2=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate=%d\nminimap=%d\npausemode=%d\nlayout15=1\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate, g_set.minimap, g_set.pause_mode);
+    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw3=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate=%d\nminimap=%d\npausemode=%d\nbuffers=%d\nlayout15=1\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate, g_set.minimap, g_set.pause_mode, g_set.buffers);
     for (int k = 0; k < NBIND; k++) fprintf(f, "bind%d=%llu\n", k, (unsigned long long)g_set.bind[k]);
     fclose(f);
 }
@@ -139,7 +139,8 @@ void port_menu_init(const char* settings_path) {
     g_set.clock = CLOCK_STOCK;
     g_set.sync = 1;   // Fewer waits: played on since test 13 without problems
     g_set.pacing = 1;  // switch-test5: on by default, the menu turns it off for comparison
-    g_set.desc_per_draw = 1;   // test11: shared bindings flicker (test10b), so Per draw is the default
+    g_set.desc_per_draw = 0;   // 0.5.1: Shared again (the set from MSR-nx 0.8.5, and kept draw states wait for image
+                               // writes, the likely cause of test10b's flicker); a new key so older settings do not hold it
     g_set.state_every = 0;   // 0.5.0: the settings played through test 22 (state on change, screens and
     g_set.screens_vram = 1;  // copies through VRAM) are the defaults for a fresh install
     g_set.copies = 1;
@@ -164,7 +165,8 @@ void port_menu_init(const char* settings_path) {
             else if (sscanf(line, "fps60=%d", &v) == 1) g_set.fps60 = v != 0;
             else if (sscanf(line, "gxthread=%d", &v) == 1) g_set.gxthread = v != 0;
             else if (sscanf(line, "pacing=%d", &v) == 1) g_set.pacing = v != 0;
-            else if (sscanf(line, "descperdraw2=%d", &v) == 1) g_set.desc_per_draw = v != 0;
+            else if (sscanf(line, "descperdraw3=%d", &v) == 1) g_set.desc_per_draw = v != 0;
+            else if (sscanf(line, "buffers=%d", &v) == 1) g_set.buffers = v != 0;
             else if (sscanf(line, "stateevery=%d", &v) == 1) g_set.state_every = v != 0;
             else if (sscanf(line, "noskip=%d", &v) == 1) g_set.noskip = v != 0;
             else if (sscanf(line, "minimap=%d", &v) == 1) g_set.minimap = v != 0;
@@ -230,10 +232,10 @@ static void draw(void) {
     fill(0, PANEL_H - 4, PANEL_W, 4, RGBA(230, 120, 30));
     text(24, 16, "albw-nx port menu", RGBA(255, 200, 120));
     int y = 56;
-    for (int r = 0; r < NROWS; r++, y += 23) {   // 27 rows since test15
+    for (int r = 0; r < NROWS; r++, y += 22) {   // 28 rows since 0.5.1 (Screen buffers): 22 apart to fit
         if (r == ROW_BIND0 || r == ROW_RESET) y += 8;
         int sel = r == g_row;
-        if (sel) fill(12, y - 4, PANEL_W - 24, 23, RGBA(50, 70, 110));
+        if (sel) fill(12, y - 4, PANEL_W - 24, 22, RGBA(50, 70, 110));
         u32 c = sel ? RGBA(255, 255, 255) : RGBA(190, 200, 215);
         char v[64] = "";
         const char* label = "";
@@ -244,6 +246,7 @@ static void draw(void) {
         else if (r == ROW_GPU) { label = "GPU clock"; snprintf(v, sizeof v, "< %s >", k_gpu_names[g_set.gpu]); }
         else if (r == ROW_SYNC) { static const char* sn[3] = {"Safe", "Fewer waits", "Lean"}; label = "GPU sync"; snprintf(v, sizeof v, "< %s >", sn[g_set.sync]); }
         else if (r == ROW_PACING) { label = "Frame pacing"; snprintf(v, sizeof v, "< %s >", g_set.pacing ? "On" : "Off"); }
+        else if (r == ROW_BUFFERS) { label = "Screen buffers"; snprintf(v, sizeof v, "< %s >", g_set.buffers ? "3 (smoother)" : "2"); }
         else if (r == ROW_GXT) { label = "Graphics thread"; snprintf(v, sizeof v, "< %s >", g_set.gxthread ? "Off" : "On"); }
         else if (r == ROW_DESC) { label = "Texture bindings"; snprintf(v, sizeof v, "< %s >", g_set.desc_per_draw ? "Per draw" : "Shared"); }
         else if (r == ROW_GPUTEST) { static const char* gn[3] = {"Off", "Skip draws", "Flat pixels"}; label = "GPU test"; snprintf(v, sizeof v, "< %s >", gn[g_gpu_test_mode]); }
@@ -370,6 +373,11 @@ u32 port_menu_input(u64 held) {
             g_dirty = 1;
         }
         if (dx && g_row == ROW_SYNC) { g_set.sync = (g_set.sync + 3 + dx) % 3; dkr_set_sync_mode(g_set.sync); g_dirty = 1; }
+        if ((dx || (down & HidNpadButton_A)) && g_row == ROW_BUFFERS) {   // main_nx.c remakes the swapchain at the next present
+            g_set.buffers = !g_set.buffers;
+            msr_receipt("menu: screen buffers %d", 2 + g_set.buffers);
+            g_dirty = 1;
+        }
         if ((dx || (down & HidNpadButton_A)) && g_row == ROW_FPS) { g_set.show_fps = !g_set.show_fps; g_dirty = 1; }
         if (dx && g_row == ROW_CLOCK) { g_set.clock = (g_set.clock + CLOCK_COUNT + dx) % CLOCK_COUNT; clock_apply(); g_dirty = 1; }
         if (down & HidNpadButton_A) {

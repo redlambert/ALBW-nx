@@ -2,6 +2,35 @@
 
 Newest first.
 
+## 2026-12-07: 0.5.1 (redlambert fork), text flicker, shared set from MSR-nx, local build
+
+- Alec's run001 and run002 (0.5.0, CPU 1581 and GPU 460 MHz from an outside tool): text box lines
+  lost runs of letters for one frame, every 0.1 to 0.3 s, two- and three-line boxes alike (every
+  frame of two capture videos checked). Gone with Draw state Full or State uploads Every draw, the
+  two settings that turn off kept draw states (vals_same). run003 (stock clocks, 9 minutes): 59 to
+  60 a second in most places, 42 to 50 in busy ones with the GPU idle 5 to 10% of the time; about 70
+  to 80 us of GPU time per draw over 200 to 260 draws a picture; VRAM work about 3 ms a picture
+  (stores and transfers). Area changes: the game's own code 14 to 30 ms, file reads 6.6 ms of it.
+- Kept draw states (theory until a test shows which): they used their textures without looking
+  them up and bound nothing, so (1) a texture changed since was drawn from the old copy, (2) a VRAM
+  kernel in between left its own descriptor set bound, (3) the wait for an image write that
+  rebinding brought (see g_tex_written) was missing. Now a kept state looks its textures up, is
+  bound again after any kernel (Xlate.kruns) or when the pixel shader values differ from the last
+  pushed, and waits for image writes. Receipt line "kept draw states bound again" counts each case.
+- Shared descriptor set: MSR-nx 0.8.3 to 0.8.5's design (65536 image slots used in order in 4
+  parts with fences, samplers by content in a hash table). The old pool searched up to 4096 slots
+  per texture unit per draw and started over with flush(1). Shared is the default again (settings
+  key descperdraw3); receipt line "shared set".
+- Screen buffers row (2 or 3, MSR-nx 0.8.7, settings key buffers). Menu rows 22 px apart.
+- vram_ops.inc: a pixel's bytes from one or two word loads (ldpx) instead of a load per byte;
+  k_store does not read VRAM first (its groups are written whole). tools/tests/vram_ops_test.cpp:
+  all 669 checks pass. All 16 kernels compile (glslangValidator).
+- RomFS reads over 64 KB through an unbuffered file descriptor (run003: about 40 us per KB whatever
+  the size through the FILE). Receipt line "large file reads". Theory until a run shows the time.
+- tools/switch/local_build.sh: git pull, then the whole build on the owner's PC (MSYS2), the dump
+  itself as input (extract_3ds.py --code-only), libuam.a from the MSR-nx kit, the shader pack and
+  fragment configurations copied from the 0.5.0 release's albw-nx.nro.
+
 ## 2026-11-25: test11 to test12c, shader cost, the emulation table, screen pictures
 
 - test11 (commit cccd458): straight-line fragment shaders (runtime/gpu/fs_straight.c), light and
