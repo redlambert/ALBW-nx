@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-07 (0.5.1d).
+on 2026-12-07 (0.5.1e).
 
 ## What this is
 
@@ -150,9 +150,7 @@ on 2026-12-07 (0.5.1d).
 
 ## Next step
 
-Have Alec upload the 0.5.1d zip, run the build command once, then in one session:
-- On the map page: check Gear and Items can be reached with the D-pad
-- Open Items, put the page down with a minus tap while Items is up: the world should stay still
-  (no Link sounds); page up again, leave Items through the game, page down: play goes on
-- Drag an item to the Y slot with A held and the D-pad
-- Send the run folder (it holds the page_NN.txt dumps) and what he saw
+Have Alec upload the 0.5.1e zip, run the build command once, then from a save before the lamp
+(or a new game) play to the lamp and equip it with the D-pad and A only, with the page closed
+when the lamp is picked up. Check in the receipt: "page opened by the port", the Gm_Explain lines,
+the item slot with the lamp in the button list, the highlight moves, "left paused for the game".

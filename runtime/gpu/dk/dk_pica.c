@@ -2524,7 +2524,9 @@ static u32 g_rt_n, g_rt_pos;
 static DkMemBlock g_rt_code;
 static char g_cache_dir[256];
 enum { JOB_FREE, JOB_QUEUED, JOB_RUNNING, JOB_DONE, JOB_FAILED };
-typedef struct { int state, vert; u64 key; char* glsl; u8* dksh; u32 size; u32 ms; u32 hits; u64 t_req; } Job;
+// 0.5.1e: t_start and t_done, to split a compile's wait into the queue, the compile and the
+// install (run005: two fragment shaders compiled in about 70 ms each were ready 45 s after asked)
+typedef struct { int state, vert; u64 key; char* glsl; u8* dksh; u32 size; u32 ms; u32 hits; u64 t_req, t_start, t_done; } Job;
 // switch-test5: the records of missing configurations (vs_new.bin / fs_new.bin) are written to the
 // SD card by the compile thread, not the graphics thread.
 typedef struct { const char* path; u8* data; u32 size; } PendingWrite;
@@ -2664,8 +2666,9 @@ static void compile_thread(void* arg) {
         }
         if (!j) { mutexUnlock(&g_jmutex); continue; }
         j->state = JOB_RUNNING;
-        mutexUnlock(&g_jmutex);
         u64 t0 = armGetSystemTick();
+        j->t_start = t0;
+        mutexUnlock(&g_jmutex);
         char tmp[300], final[300];
         const char* pre = j->vert ? "vs" : "fs";
         snprintf(tmp, sizeof tmp, "%s/%s_%016llX.tmp", g_cache_dir, pre, (unsigned long long)j->key);
@@ -2693,6 +2696,7 @@ static void compile_thread(void* arg) {
         j->dksh = data;
         j->size = (u32)size;
         j->ms = ms;
+        j->t_done = armGetSystemTick();
         j->state = data ? JOB_DONE : JOB_FAILED;
         mutexUnlock(&g_jmutex);
     }
@@ -2717,7 +2721,11 @@ static void fs_compile_poll(void) {
                     g_queue_n++;
                 }
                 if (j->ms > g_compile_max_ms) g_compile_max_ms = j->ms;
-                msr_receipt("gpu: %s shader %016llX compiled on the Switch in %u ms", j->vert ? "vertex" : "fragment", (unsigned long long)j->key, j->ms);
+                u64 now = armGetSystemTick();
+                msr_receipt("gpu: %s shader %016llX compiled on the Switch in %u ms (queued %llu ms before it started, installed %llu ms after it finished)",
+                            j->vert ? "vertex" : "fragment", (unsigned long long)j->key, j->ms,
+                            (unsigned long long)(armTicksToNs(j->t_start - j->t_req) / 1000000),
+                            (unsigned long long)(armTicksToNs(now - j->t_done) / 1000000));
             }
             free(j->dksh);
             j->dksh = 0;

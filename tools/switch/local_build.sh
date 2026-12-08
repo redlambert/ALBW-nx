@@ -48,7 +48,7 @@ OFFICIAL=""
 export DEVKITPRO=${DEVKITPRO:-/opt/devkitpro}
 export PATH=$DEVKITPRO/devkitA64/bin:$DEVKITPRO/tools/bin:$PATH
 B=build/local
-VERSION="0.5.1d-local"
+VERSION="0.5.1e-local"
 
 # ---- the fork's latest files -----------------------------------------------------------------
 echo "[1/8] Bringing in the fork's latest files from GitHub"

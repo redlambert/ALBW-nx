@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.5.1d"
+#define MSR_VERSION "0.5.1e"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -792,6 +792,13 @@ static u32 page_input(u64 held) {
             if (sc < bs) { bs = sc; best = k; }
         }
         if (best >= 0) g_hl.t = t[best];
+        static int logged;   // 0.5.1e: each move, so a run shows what the D-pad and stick did
+        if (logged < 300) {
+            logged++;
+            static const char* k_dir[] = {"", "right", "left", "up", "down"};
+            if (best >= 0) msr_receipt("ui: highlight %s to %s %s at %d,%d", k_dir[dir], g_hl.t.layout, g_hl.t.pane, g_hl.t.x, g_hl.t.y);
+            else msr_receipt("ui: highlight %s: no button that way (on %s %s at %d,%d, %d buttons)", k_dir[dir], g_hl.t.layout, g_hl.t.pane, g_hl.t.x, g_hl.t.y, n);
+        }
     }
     if ((down & HidNpadButton_A) && g_hl.on && !g_finger) {
         g_finger = 1;
@@ -860,17 +867,20 @@ static void input_poll(void) {
             }
         } else { held_since = 0; fired = 0; }
     }
-    // the first presses go to the receipt, to check that the game is being told about them
-    static u32 last_b;
+    // the first presses go to the receipt, to check that the game is being told about them.
+    // 0.5.1e: compared with the last raw value (it was compared with the value after the page took
+    // its buttons, so a D-pad held on the page logged every frame and run006 used all 60 in 3 s),
+    // and 300 of them; "(page)" marks ones the page kept from the game.
+    static u32 last_raw;
     static unsigned logged;
-    if (b != last_b && logged < 60) {
-        logged++;
-        msr_receipt("input: buttons %03X at %.1f s (game has shown %u top-screen pictures)", b,
-                    (msr_now_ns() - g_start_ns) / 1e9, msr_fb[0].swaps);
-    }
     u32 keep = page_input(padGetButtons(&g_pad));   // test15: the page's own buttons, kept from the game
+    if (b != last_raw && logged < 300) {
+        logged++;
+        msr_receipt("input: buttons %03X at %.1f s (game has shown %u top-screen pictures)%s", b,
+                    (msr_now_ns() - g_start_ns) / 1e9, msr_fb[0].swaps, (b & keep) ? " (page)" : "");
+    }
+    last_raw = b;
     b &= ~keep;
-    last_b = b;
     msr_buttons = b;
     HidAnalogStickState s = padGetStickPos(&g_pad, 0);
     int stick_off = g_menu_open || keep;

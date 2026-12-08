@@ -425,6 +425,15 @@ u32 port_menu_input(u64 held) {
         minus_used = 0;
     }
     if (g_map_view && (!single || !albw_ui_gameplay())) { g_map_view = 0; albw_ui_set_page(0); }   // layout changed, or play ended
+    if (single && albw_ui_gameplay() && !g_map_view && !g_menu_open) {   // 0.5.1e: the game wants the bottom screen
+        char why[96];
+        if (albw_ui_page_wanted(why, sizeof why)) {
+            g_map_view = 1;
+            albw_ui_set_page(1);
+            msr_receipt("ui: bottom screen page opened by the port: %s", why);
+            albw_ui_page_opened_by_port();
+        }
+    }
     u32 b = 0;
     for (int k = 0; k < NBIND; k++) {
         u64 sb = g_set.bind[k];

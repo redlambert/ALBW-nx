@@ -2,6 +2,39 @@
 
 Newest first.
 
+## 2026-12-07: 0.5.1e, the lamp tutorial and the Items page highlight
+
+- run006 (0.5.1d, outside overclock still on): new game to the lamp. Three capture videos (every
+  frame looked at), 12 pane dumps, receipt. In the lamp tutorial the game calculated no layouts at
+  all (95 s), so 0.5.1c's check (Gm_MainSystemItemB calculated in the last half second) said the
+  game's Items screen was not up: the page went down at 110 s, the port lifted the pause ("flags
+  were 3"), and the top screen sat on "Equip your items." until Alec opened the page again and
+  equipped the lamp by touch. With no layout calculated, the highlight also fell back to the map's
+  4 buttons (pin stock, zoom, an unplaced pin, the pin delete button) on top of the Items page, so
+  the D-pad could not reach the lamp.
+- Pane dumps: the Items window N_Window_00 is flags 13 alpha 00 00 closed, flags 03 alpha FF FF
+  open; every empty slot's Item_00 picture is hidden (flags 10); the slide button (L_SlideBtn_00)
+  is drawn by 0x0 panes; the 20 Gm_PinSticked are unplaced (calculated 1089 frames before) and
+  Gm_PinMenuWindow was never calculated.
+- 0.5.1e: the game's Items screen is found by N_Window_00's alpha, and while it is up the page
+  offers its buttons only. Slots need their Item_00 shown; 0x0 art draws nothing. Of the map's
+  layouts only Gm_FieldMap and the tabs skip the in-use check. The page opens by itself when the
+  game's Items screen has been up half a second with the page down, or when a Gm_Explain...B
+  tutorial layout starts drawing (theory: the "Equip your items." step uses Gm_ExplainItemMaskB;
+  the receipt logs each start and stop). Button lists go to the receipt once steady for 10 frames
+  (run006 spent all 80 on the opening slide); pane dumps are built in memory and written at once
+  (run006's took about 350 ms each, 17 pictures a second at 50 s); highlight moves and TaskMainGame
+  flag changes are logged.
+- Unverified: that a slot holding an item has Item_00 shown (no dump yet of a slot with an item).
+- Data for the next run, checked against every open problem before it went out: event_NN.txt
+  (every layout of both screens, pane by pane) when the port opens the page, a Gm_Explain layout
+  starts or stops drawing, the game changes TaskMainGame's flags with the page down, or the page
+  goes down with the game's Items screen up; page_NN.txt for each steady set of page buttons;
+  TaskMainGame flag changes marked by the port or by the game; every highlight move; input lines
+  fixed (they were compared after the page took its buttons, so a held D-pad logged every frame)
+  and 300 of them; each compiled shader's time in the queue and before install (run005's 45 s wait
+  for two shaders compiled in 70 ms).
+
 ## 2026-12-07: 0.5.1d, the page's pane dumps without a button
 
 - Alec never clicks the sticks in, so 0.5.1c's dump on both sticks clicked would never run. Now

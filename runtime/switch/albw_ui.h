@@ -18,3 +18,7 @@ void albw_ui_set_pause_mode(int mode);
 int albw_ui_targets(UiTarget* out, int max);
 // 0.5.1d: the run folder; each new set of page buttons writes page_NN.txt there (the first 12).
 void albw_ui_set_dir(const char* dir);
+// 0.5.1e: the game wants the bottom screen while the page is down (its Items screen, a bottom
+// screen tutorial): returns 1 once per request with the reason in why.
+int albw_ui_page_wanted(char* why, int cap);
+void albw_ui_page_opened_by_port(void);
