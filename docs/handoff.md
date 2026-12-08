@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-07 (0.5.1c).
+on 2026-12-07 (0.5.1d).
 
 ## What this is
 
@@ -38,6 +38,8 @@ on 2026-12-07 (0.5.1c).
 - Never put game files (dump, code.bin, exheader, RomFS, generated code, shader packs) in any repo
 - Code must be cleanly formatted: one statement per line, nested lines indented
 - Never write code that deletes data it was not told to delete
+- Never ask him to click the sticks in (both sticks clicked for a picture, or anything else): he
+  won't. Diagnostics must happen on their own
 
 ## Alec's setup
 
@@ -103,7 +105,8 @@ on 2026-12-07 (0.5.1c).
 - Gear and Items tabs offered with the map; map buttons and tabs left out while the game's Items
   screen is up; no "all checked" fallback while some layouts were in use before
 - A held on the page is a finger held (drags work)
-- Both sticks clicked with the page up writes pNNN_page.txt (every bottom screen pane)
+- 0.5.1d: each new set of page buttons writes page_NN.txt in the run folder (every bottom screen
+  pane, the first 12 sets), no button needed
 
 ## Measurements so far
 
@@ -141,16 +144,15 @@ on 2026-12-07 (0.5.1c).
 4. Upstream known issue: bottom screen highlights on spots without a button. 0.5.1c fixed the
    tabs and the Items page leaks (see the progress log). Still open: pin delete button, an unplaced
    pin, empty item slots, the 26x40 button at 0,179 on the Items page. Fix them from the
-   pNNN_page.txt pane dumps (both sticks clicked with the page up)
+   page_NN.txt pane dumps in the run folder
 5. Upstream known issue: a lost frame crossing overworld screen edges. Alec chose to leave it
    out: the game's own area-change code is the cost, not file reads
 
 ## Next step
 
-Have Alec upload the 0.5.1c zip, run the build command once, then in one session:
-- On the map page: check Gear and Items can be reached with the D-pad; both sticks clicked once
-  with the highlight on an empty spot (pane dump)
+Have Alec upload the 0.5.1d zip, run the build command once, then in one session:
+- On the map page: check Gear and Items can be reached with the D-pad
 - Open Items, put the page down with a minus tap while Items is up: the world should stay still
   (no Link sounds); page up again, leave Items through the game, page down: play goes on
-- Drag an item to the Y slot with A held and the D-pad; both sticks clicked once on the Items page
-- Send the run folder and what he saw
+- Drag an item to the Y slot with A held and the D-pad
+- Send the run folder (it holds the page_NN.txt dumps) and what he saw

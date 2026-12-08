@@ -2,6 +2,12 @@
 
 Newest first.
 
+## 2026-12-07: 0.5.1d, the page's pane dumps without a button
+
+- Alec never clicks the sticks in, so 0.5.1c's dump on both sticks clicked would never run. Now
+  each new set of page buttons (the receipt's "ui: bottom screen buttons" lines) also writes
+  page_NN.txt in the run folder, the first 12 sets. Nothing to press.
+
 ## 2026-12-07: 0.5.1c, the bottom screen page and the game's own Items screen
 
 - run005 (0.5.1b, CPU 1581 and GPU 460 MHz from an outside tool, Reuse test never changed, 3D
@@ -25,7 +31,8 @@ Newest first.
 - Not fixed yet (need the game's panes): the pin delete button (Gm_PinMenuWindow B_PinBtnDelete_00)
   and a pin (Gm_PinSticked B_PinL_00) offered on the map where nothing is drawn, empty item slots,
   and Gm_MainSystemItemB's B_Btn_00 at 0,179 (26x40) at the left edge. Both sticks clicked with the
-  page up now also writes pNNN_page.txt: every bottom screen layout pane by pane.
+  page up now also writes pNNN_page.txt: every bottom screen layout pane by pane (0.5.1d: written on
+  its own instead).
 - A on the page is a finger held while A is held (6 frames at least); moving the highlight with A
   held slides the finger 12 pixels a frame, so drags (an item onto the Y slot) work.
 - Seen, not changed: two fragment shaders took 45 s from request to ready (366 to 411 s) while

@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.5.1c"
+#define MSR_VERSION "0.5.1d"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -907,11 +907,6 @@ static void input_poll(void) {
         if (both && !was && !g_out_shot) {
             snprintf(g_out_shot_tag, sizeof g_out_shot_tag, "p%03d", (int)((msr_now_ns() - g_start_ns) / 1000000000ull));
             g_out_shot = 1;
-            if (g_map_view) {   // 0.5.1c: with the page up, its layouts pane by pane too (albw_ui.c)
-                char lp[200];
-                snprintf(lp, sizeof lp, "%s/%s_page.txt", g_run_dir, g_out_shot_tag);
-                albw_ui_request_dump(lp);
-            }
             if (g_set.scale && g_debug) {   // and the renderer's own images on the way (dk_pica.c dump_all)
                 char pre[200];
                 snprintf(pre, sizeof pre, "%s/%s", g_run_dir, g_out_shot_tag);
@@ -953,6 +948,7 @@ int main(int argc, char** argv) {
     int n = top + 1 > 999 ? 1 : top + 1;
     snprintf(g_run_dir, sizeof g_run_dir, DIR "/switchlogs/run%03d", n);
     mkdir(g_run_dir, 0777);
+    albw_ui_set_dir(g_run_dir);   // 0.5.1d: the page's pane dumps (albw_ui.c)
     if (!g_debug) {   // keep the last thirty runs
         DirHandle* d = opendir(DIR "/switchlogs");
         char old[160], f[300];

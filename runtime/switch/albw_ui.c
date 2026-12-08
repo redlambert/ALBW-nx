@@ -485,6 +485,7 @@ static int game_items_open(void) {
     }
     return 0;
 }
+static void want_dump(void);
 static void build_targets(void) {
     // 0.5.1c: with the game's Items screen up it covers the whole bottom screen, so the field map
     // under it (still visible, run005: its pin stock and zoom were offered on the Items page) and
@@ -551,22 +552,30 @@ static void build_targets(void) {
                     skipped[0] ? "; layouts not used: " : "", skipped);
         for (int k = 0; k < g_nwork; k++)
             msr_receipt("  %s %s at %d,%d size %dx%d", g_work[k].layout, g_work[k].pane, g_work[k].x, g_work[k].y, g_work[k].w, g_work[k].h);
+        want_dump();
     }
 }
 
-// 0.5.1c: the bottom screen's layouts pane by pane, into a file (both sticks clicked with the page
-// up, main_nx.c), so the next fixes to the highlight are made from what the game has, not guesses:
-// every pane's name, kind (vtable), visible flag, alphas, base position and place on the screen.
+// 0.5.1d: the bottom screen's layouts pane by pane, into page_NN.txt in the run folder, on its own
+// each time the page offers a new set of buttons (the first 12 sets), so the next fixes to the
+// highlight are made from what the game has, not guesses: every pane's name, kind (vtable),
+// visible flag, alphas, base position and place on the screen. (0.5.1c asked for both sticks
+// clicked; Alec never clicks them.)
+static char g_dump_dir[160];
 static char g_dump_path[200];
-static volatile int g_dump_want;
-void albw_ui_request_dump(const char* path) {
-    if (g_dump_want) return;
-    snprintf(g_dump_path, sizeof g_dump_path, "%s", path);
+static int g_dump_want, g_dumps;
+void albw_ui_set_dir(const char* dir) {
+    snprintf(g_dump_dir, sizeof g_dump_dir, "%s", dir);
+}
+static void want_dump(void) {
+    if (g_dump_want || !g_dump_dir[0] || g_dumps >= 12) return;
+    g_dumps++;
+    snprintf(g_dump_path, sizeof g_dump_path, "%s/page_%02d.txt", g_dump_dir, g_dumps);
     g_dump_want = 1;
 }
 static int g_dump_lines;
 static void dump_pane(FILE* f, u32 pane, int depth) {
-    if (depth > 16 || g_dump_lines >= 40000 || !pane_ok(pane)) return;
+    if (depth > 16 || g_dump_lines >= 20000 || !pane_ok(pane)) return;
     g_dump_lines++;
     char nm[24];
     str_at(pane + 0x80, nm, sizeof nm);
