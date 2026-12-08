@@ -2,6 +2,25 @@
 
 Newest first.
 
+## 2026-12-07: 0.5.1b, the Reuse test row (text flicker not found yet)
+
+- run004 (0.5.1, CPU 1581 and GPU 460 MHz from an outside tool, Texture bindings Shared by
+  default): the text flicker much worse (two capture videos: 42 one-frame blanks in 30 s, 28 in
+  16 s). Every 0.5.1 kept-state check counted 0 the whole run, so stale textures, a VRAM kernel in
+  between, new pixel shader values and missing image-write waits are ruled out as the cause.
+  Shared bindings made up to 13,000 full barriers per 5 s (g_tex_written). Large RomFS reads
+  through the unbuffered handle: 11169 KB in 264 ms, 5011 KB in 152 ms (run003 through the FILE:
+  13 to 25 MB/s; run003 was at stock CPU, so not a like-for-like comparison).
+- Texture bindings Per draw is the default again (key descperdraw3). The 0.5.1 shared set and its
+  counters stay, selectable in the menu.
+- Reuse test row (not saved, dk_pica.c g_reuse_test): 1 no kept values (vals_same never), 2 kept
+  values with the textures and descriptors bound again, 3 kept values with the render target,
+  textures, translation and render state looked up and bound again. Receipt line "reuse test"
+  counts the draws each changed. Which of them stops the flicker says where the cause is.
+- local_build.sh starts its new copy after git pull brings an update (bash keeps reading the old
+  file otherwise, which is what happened on the first 0.5.1 build).
+- docs/handoff.md: the state of the fork for a fresh session.
+
 ## 2026-12-07: 0.5.1 (redlambert fork), text flicker, shared set from MSR-nx, local build
 
 - Alec's run001 and run002 (0.5.0, CPU 1581 and GPU 460 MHz from an outside tool): text box lines

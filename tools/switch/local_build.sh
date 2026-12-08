@@ -48,12 +48,19 @@ OFFICIAL=""
 export DEVKITPRO=${DEVKITPRO:-/opt/devkitpro}
 export PATH=$DEVKITPRO/devkitA64/bin:$DEVKITPRO/tools/bin:$PATH
 B=build/local
-VERSION="0.5.1-local"
+VERSION="0.5.1b-local"
 
 # ---- the fork's latest files -----------------------------------------------------------------
 echo "[1/8] Bringing in the fork's latest files from GitHub"
 if [ -d .git ]; then
+    BEFORE="$(git rev-parse HEAD)"
     git pull --ff-only || fail "git pull did not work (the message above says why). Files changed in this folder by hand stop it; tell Claude what it printed"
+    # an update may have changed this script while bash was running the old copy: start the new one
+    if [ "$(git rev-parse HEAD)" != "$BEFORE" ] && [ -z "$ALBW_BUILD_RESTARTED" ]; then
+        echo "    updated: starting the new build script"
+        export ALBW_BUILD_RESTARTED=1
+        exec bash "$REPO/tools/switch/local_build.sh" "$@"
+    fi
 else
     echo "    not a git clone: building the files as they are"
 fi

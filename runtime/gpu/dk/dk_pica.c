@@ -320,6 +320,16 @@ static unsigned g_tex_waits;   // per report
 // copy, per report: a texture (looked up again), the color values pushed to the pixel shader, and
 // waits for a texture write before a draw that did not bind its textures again
 static unsigned g_tex_changes;   // textures decoded or uploaded again (any draw)
+// 0.5.1b: Reuse test (port menu, not saved), to find which part of a kept draw state (Draw state
+// Translated) leaves runs of text letters out for a frame (run001/run002; run004 with 0.5.1: every
+// 0.5.1 check counted 0). 0 normal; 1 no kept values (vals_same never); 2 kept values but the
+// textures and their descriptors bound again; 3 kept values but the render target, textures and
+// render state looked up and bound again (the structure not kept). Draw state Full or State
+// uploads Every draw keep nothing (both stopped it in run002).
+static int g_reuse_test;
+static unsigned g_reuse_draws[4];
+void dkr_set_reuse_test(int t) { g_reuse_test = t; g_x.valid = 0; }
+void dkr_reuse_stats(unsigned out[4]) { for (int k = 0; k < 4; k++) { out[k] = g_reuse_draws[k]; g_reuse_draws[k] = 0; } }
 static unsigned g_kept_tex_moved, g_kept_fs_moved, g_kept_waits, g_kept_kernel;
 void dkr_kept_stats(unsigned out[4]) {
     out[0] = g_kept_tex_moved; out[1] = g_kept_kernel; out[2] = g_kept_fs_moved; out[3] = g_kept_waits;
@@ -1455,14 +1465,14 @@ static int dk_draw(int indexed) {
     unsigned f_entry = g_flushes;
     int fast = eligible && g_xlate_mode == 1;
     // the values (textures, combiner constants, lights) too: then nothing is derived again
-    int vals_same = fast && g_x.valv == pica_value_version;
+    int vals_same = fast && g_x.valv == pica_value_version && g_reuse_test != 1;
     if (vals_same && g_x.kruns != g_kernel_runs) { vals_same = 0; g_kept_kernel++; }   // 0.5.1, see Xlate.kruns
 
     // ---- phase A: everything that may flush (surface and texture uploads, readbacks)
     Surf* cs = 0, *ds = 0;
     DkImage* tex[3] = {0, 0, 0};
-    int full_a = !fast;
-    if (fast) {
+    int full_a = !fast || g_reuse_test == 3;
+    if (fast && g_reuse_test != 3) {
         cs = g_x.cs; ds = g_x.ds;
         if (vals_same) {
             // 0.5.1 (Alec's run002: pieces of text lines blank for one frame, gone with Draw state Full
@@ -1719,7 +1729,7 @@ static int dk_draw(int indexed) {
         g_tex_written = 0;
         g_kept_waits++;
     }
-    if (!vals_same) {   // descriptors and textures bound (new values, or a full derivation)
+    if (!vals_same || g_reuse_test == 2) {   // descriptors and textures bound (new values, or a full derivation; 0.5.1b: Reuse test 2 always)
     if (shared && g_tex_written) {   // see g_tex_written
         dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
         g_tex_written = 0;
@@ -1744,7 +1754,7 @@ static int dk_draw(int indexed) {
     dkCmdBufBindTextures(g_cmd, DkStage_Fragment, 0, th, 4);
     }
     PH(4);
-    if (fast) { sh[0] = g_x.sh[0]; sh[1] = g_x.sh[1]; ez = g_x.ez; }
+    if (fast && g_reuse_test != 3) { sh[0] = g_x.sh[0]; sh[1] = g_x.sh[1]; ez = g_x.ez; }
     else {
     // test14: one kept translation per structure (shaders, render state), looked up by a hash of
     // the structure registers and what else they are derived with; built from the registers and
@@ -1801,6 +1811,7 @@ static int dk_draw(int indexed) {
             if (g_x_logged < 20) { g_x_logged++; msr_receipt("draw state check: %s differs from the kept translation", what); }
         }
     }
+    if (fast && g_reuse_test) g_reuse_draws[g_reuse_test]++;   // kept-state draws the test changed
     if (fast) {
         g_x_fast++;
         if (!vals_same) {   // new values kept for the next draw

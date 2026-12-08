@@ -1,0 +1,145 @@
+# Handoff: redlambert/ALBW-nx (December 2026)
+
+This document is for a fresh Claude session that has only this file and the repo. Read it fully,
+then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
+on 2026-12-07.
+
+## What this is
+
+- ALBW-nx is FurryLilManChild's native Nintendo Switch port of The Legend of Zelda: A Link Between
+  Worlds (3DS, USA cartridge). The game's ARM code is translated to C ahead of time (`tools/gen`)
+  and compiled into the .nro. The 3DS GPU (PICA200) is reimplemented on deko3d
+  (`runtime/gpu/dk/dk_pica.c`). Upstream: https://github.com/FurryLilManChild/ALBW-nx, release
+  0.5.0 (commit 91bf732).
+- `redlambert/ALBW-nx` is the owner's fork. The owner is Alec. He plays on a modded Switch, in
+  handheld mode, and is not a programmer by background: he follows exact instructions.
+- The same author made MSR-nx (Metroid: Samus Returns). Alec's fork `redlambert/MSR-nx` is public
+  and further along on GPU speed (its `docs/progress-log.md`, versions 0.8.2 to 0.8.7). ALBW-nx was
+  split from MSR-nx before those changes; identifiers still say `msr_`. Ideas move between the two.
+
+## How Alec works (follow these)
+
+- Never use em dashes in anything you write (replies, code comments, docs, commits)
+- Bullet points never end with a period
+- Answer direct questions briefly and get to action. Plain words, no jargon he would have to look up
+- Give a firm recommendation when he asks for one, not a menu of options
+- Never build on a guess: get the log, file or video first. Never present a guess as a fact
+- Minimize test rounds, even at a higher credit cost: put everything testable into one build, and
+  give him one test session that answers all open questions. He dislikes "one more round"
+- After two failed attempts with no visible change, stop and find the real cause first
+- Don't expand scope without asking. If you worry about including something, say so and ask
+- When he challenges a claim, recheck the source instead of defending it
+- Review logs and videos fully, not by sampling
+- Code deliveries: a zip of only the files changed in that turn, in the repo's folder layout
+  (for example `runtime/gpu/dk/dk_pica.c`). He uploads them to GitHub (Add file, Upload files), and
+  one command (`local_build.sh`, below) brings them onto his PC and builds. Never tell him to copy
+  files into PC folders by hand
+- Every delivery says which files go where on the Switch, even when it's only the .nro
+- Never put game files (dump, code.bin, exheader, RomFS, generated code, shader packs) in any repo
+- Code must be cleanly formatted: one statement per line, nested lines indented
+- Never write code that deletes data it was not told to delete
+
+## Alec's setup
+
+- Windows PC with devkitPro (switch-dev) and its MSYS2 terminal; Windows Python 3 with capstone
+  (run through `py -3`; MSYS2's own python3 has no capstone and crashes, see local_build.sh)
+- `D:\ALBW-nx\ALBW-nx-src`: git clone of redlambert/ALBW-nx (never edit it by hand: git pull)
+- `D:\ALBW-nx\official-0.5.0.nro`: the 0.5.0 release's albw-nx.nro (source of the shader pack)
+- `C:\MSR-kit\libuam.a`: from his MSR-nx "Switch runtime kit" workflow; ALBW pins the same uam
+  commit and the same `tools/switch/uam/uam_iface.cpp`, so it is reused
+- Dump: `D:\Emulation\3DS Emulation\3DS Games\Legend of Zelda, The - A Link Between Worlds (USA) (En,Fr,Es).cci`
+- The build command (one line, in MSYS2; it does git pull first):
+
+      bash /d/ALBW-nx/ALBW-nx-src/tools/switch/local_build.sh "D:\Emulation\3DS Emulation\3DS Games\Legend of Zelda, The - A Link Between Worlds (USA) (En,Fr,Es).cci" "C:\MSR-kit" "D:\ALBW-nx\official-0.5.0.nro"
+
+  Output: `D:\ALBW-nx\ALBW-nx-src\build\local\out\albw-nx.nro`. It should print "fragment
+  configurations copied: 429". His MSYS2 window once added `^[[200~` to pasted lines; the fix is
+  `bind 'set enable-bracketed-paste off'`
+- Switch: `sdmc:/switch/albw-nx/` holds albw-nx.nro, code.bin, exheader.bin, romfs.bin and
+  `shadercache11` (keep it). Logs: `sdmc:/switch/albw-nx/switchlogs/runNNN/receipt.txt`; he sends
+  the zipped run folder. He cannot give timestamps; find events in the log yourself
+- His last runs read CPU 1581 MHz and GPU 460 MHz even with the port menu at Stock: something
+  outside the port (likely sys-clk) overclocks. For baselines, ask him to turn it off and check
+  the "clocks" in each "speed at" line before trusting a run
+- He wants 60 fps at 1.5x (and eventually higher) resolution. His MSR-nx reached 57 to 60 at 2x
+  with the GPU at 614 MHz
+
+## Checking code without devkitPro (what worked in the sandbox)
+
+- C: `clang --target=aarch64-linux-gnu -D__x86_64__ -fsyntax-only -std=gnu11 -D__SWITCH__
+  -DMSR_FN_PROF` with `-idirafter /usr/include/x86_64-linux-gnu`, headers from clones of
+  switchbrew/libnx (`nx/include`) and devkitPro/deko3d (`include`), a stub `sys/lock.h`
+  (`_LOCK_T` u32, `_LOCK_RECURSIVE_T` {lock, thread_tag, counter}, `_COND_T` u32) and a stub
+  `dk_shaders.h`, plus `-Iruntime/cpu -Iruntime/os -Iruntime/gpu`
+- GLSL: npm package `glslang-validator-prebuilt-predownloaded`; wrap `vram_ops.inc` with
+  `WRAPPER` from `tools/switch/mkshaders.py` for each name in its `KERNELS` list
+- VRAM kernels on the CPU: `g++ -O2 -I runtime/gpu/dk tools/tests/vram_ops_test.cpp` (669 checks)
+- You cannot build the game here (it needs his dump). Say so; his build is the real test
+
+## What was done (all in the fork)
+
+0.5.1 (uploaded, built and run as run004):
+- `tools/switch/local_build.sh` (new): git pull, then the whole build from the .cci
+  (`tools/extract_3ds.py --code-only`), the shader pack and fragment configurations copied out of
+  the official .nro, libuam.a from the MSR kit. `tools/switch/mkshaders.py` takes `UAM` from the
+  environment
+- Kept draw states (Draw state Translated, `vals_same` in dk_draw) now look their textures up
+  again, are bound again after a VRAM kernel (`Xlate.kruns`) or when pixel shader values differ,
+  and wait for image writes. Receipt line "kept draw states bound again". run004: all 0, all run
+- Shared descriptor set rewritten after MSR-nx 0.8.3 to 0.8.5 (65536 image slots in 4 parts with
+  fences, samplers by content). Receipt line "shared set"
+- Screen buffers row (2 or 3), from MSR-nx 0.8.7
+- `vram_ops.inc`: a pixel read with one or two word loads (`ldpx`); `k_store` does not read VRAM
+  first. Passes vram_ops_test.cpp
+- RomFS reads over 64 KB through an unbuffered `open()` handle. Receipt line "large file reads"
+
+0.5.1b (in the zip that came with this handoff; to be uploaded):
+- Texture bindings default back to Per draw
+- Reuse test row (see below), version 0.5.1b, local_build.sh restarts itself after pulling an update
+- This file and a progress-log entry
+
+## Measurements so far
+
+- run001, run002 (0.5.0, overclocked): 59.8 fps nearly everywhere; hitches only on loading
+- run003 (0.5.0, stock CPU 1020 / GPU 307): 59 to 60 in most places, 42 to 50 in busy ones (around
+  4:00 to 4:30 and 5:05 to 5:20 of the run), GPU idle only 5 to 10% there; 70 to 80 us of GPU time
+  per draw, 200 to 260 draws a picture; VRAM work about 3 ms a picture. Area changes 14 to 30 ms
+  of game code (file reads 6.6 ms of it). Big reads 13 to 25 MB/s
+- run004 (0.5.1, overclocked, Shared default): flicker much worse; Shared made up to 13,000 full
+  barriers per 5 s; large reads 33 to 42 MB/s
+
+## Open problems, in priority order
+
+1. Text flicker (not in upstream's known issues). In text boxes, runs of letters go blank for one
+   frame, every 0.1 to 0.3 s, two- and three-line boxes alike. Alec's tests: Draw state Full or
+   State uploads Every draw each remove it; GPU sync, Graphics thread, Skip unseen work do not.
+   Both working settings turn off kept draw states (`fast`/`vals_same` in dk_draw). 0.5.1's checks
+   ruled out stale textures, kernels in between, pixel shader values and image-write waits.
+   Not yet ruled out: the descriptor and texture binds a kept draw skips, and the structure part of
+   a kept state (render target lookup, translation, render state binds, the stencil set).
+   0.5.1b's "Reuse test" row splits this, one choice at a time with a text box open:
+   - 1 "No kept values": flicker gone means the cause is in the value reuse (vals_same)
+   - 2 "Bind textures again": gone means the skipped descriptor and texture binds
+   - 3 "Look up state again": gone means the kept structure (target, translation, state binds)
+   The receipt's "reuse test" line confirms each choice was active. Find the exact cause in that
+   part, fix it, then remove the row
+2. Shared texture bindings flicker far worse than Per draw. Upstream parked it too ("test10b").
+   One theory, not tested: the GPU's descriptor cache holds lines covering slots written later
+   (0.5.1 removed upstream's per-write `DkInvalidateFlags_Descriptors`). Shared matters for speed:
+   in MSR-nx it gave +10 to 13 fps, and run003 shows the GPU is the limit in busy scenes
+3. Speed at stock clocks and at 1.5x: needs a run on a build with the flicker fixed. Screen
+   buffers 3 and the faster VRAM copies have not been judged yet
+4. Upstream known issue: bottom screen highlights on spots without a button. Needs pictures
+   (both sticks clicked) of the pages where it happens
+5. Upstream known issue: a lost frame crossing overworld screen edges. Alec chose to leave it
+   out: the game's own area-change code is the cost, not file reads
+
+## Next step
+
+Have Alec upload the 0.5.1b zip, run the build command once, then in one session:
+- Turn the outside overclock off (check the clocks in the receipt)
+- Open text boxes and step through Reuse test 1, 2 and 3, about 10 seconds each, noting which
+  stops the flicker (and back to Off)
+- Optional in the same session: Texture bindings Shared vs Per draw in a busy place; Screen
+  buffers 3; 3D resolution 1.5x with GPU at 460 MHz and higher
+- Send the run folder and what he saw for each choice

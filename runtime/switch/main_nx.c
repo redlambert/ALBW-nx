@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.5.0"
+#define MSR_VERSION "0.5.1b"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -1061,6 +1061,11 @@ int main(int argc, char** argv) {
                         dkr_kept_stats(ks);
                         msr_receipt("  kept draw states bound again: %u found a texture changed, %u followed a VRAM job, %u found new pixel shader values; %u waited for an image write",
                                     ks[0], ks[1], ks[2], ks[3]);
+                        void dkr_reuse_stats(unsigned out[4]);
+                        unsigned rs[4];
+                        dkr_reuse_stats(rs);
+                        if (rs[1] | rs[2] | rs[3])
+                            msr_receipt("  reuse test: kept-state draws changed by test 1 (no kept values) %u, 2 (textures bound again) %u, 3 (state looked up again) %u", rs[1], rs[2], rs[3]);
                         void dkr_set_stats(unsigned* wraps, unsigned* waits);
                         unsigned dw, dwt;
                         dkr_set_stats(&dw, &dwt);

@@ -53,7 +53,8 @@ static const char* sw_name(u64 b) {
     return "(none)";
 }
 
-enum { ROW_LAYOUT, ROW_MINIMAP, ROW_PAUSE, ROW_SCALE, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_BUFFERS, ROW_DESC, ROW_STATE, ROW_SKIP, ROW_GPUTEST, ROW_COPIES, ROW_SCREENS, ROW_XLATE, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
+enum { ROW_LAYOUT, ROW_MINIMAP, ROW_PAUSE, ROW_SCALE, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_BUFFERS, ROW_DESC, ROW_STATE, ROW_SKIP, ROW_GPUTEST, ROW_COPIES, ROW_SCREENS, ROW_XLATE, ROW_REUSE, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
+static int g_reuse;   // 0.5.1b: Reuse test row (not saved)
 
 // ---- clocks -----------------------------------------------------------------------------------------
 // The clocks the system had when the port first changed one, put back when the port exits.
@@ -139,8 +140,8 @@ void port_menu_init(const char* settings_path) {
     g_set.clock = CLOCK_STOCK;
     g_set.sync = 1;   // Fewer waits: played on since test 13 without problems
     g_set.pacing = 1;  // switch-test5: on by default, the menu turns it off for comparison
-    g_set.desc_per_draw = 0;   // 0.5.1: Shared again (the set from MSR-nx 0.8.5, and kept draw states wait for image
-                               // writes, the likely cause of test10b's flicker); a new key so older settings do not hold it
+    g_set.desc_per_draw = 1;   // 0.5.1b: Per draw again (run004: Shared made the text flicker far worse); the
+                               // descperdraw3 key, so 0.5.1's saved Shared does not carry over
     g_set.state_every = 0;   // 0.5.0: the settings played through test 22 (state on change, screens and
     g_set.screens_vram = 1;  // copies through VRAM) are the defaults for a fresh install
     g_set.copies = 1;
@@ -232,10 +233,10 @@ static void draw(void) {
     fill(0, PANEL_H - 4, PANEL_W, 4, RGBA(230, 120, 30));
     text(24, 16, "albw-nx port menu", RGBA(255, 200, 120));
     int y = 56;
-    for (int r = 0; r < NROWS; r++, y += 22) {   // 28 rows since 0.5.1 (Screen buffers): 22 apart to fit
+    for (int r = 0; r < NROWS; r++, y += 21) {   // 29 rows since 0.5.1b (Screen buffers, Reuse test): 21 apart to fit
         if (r == ROW_BIND0 || r == ROW_RESET) y += 8;
         int sel = r == g_row;
-        if (sel) fill(12, y - 4, PANEL_W - 24, 22, RGBA(50, 70, 110));
+        if (sel) fill(12, y - 4, PANEL_W - 24, 21, RGBA(50, 70, 110));
         u32 c = sel ? RGBA(255, 255, 255) : RGBA(190, 200, 215);
         char v[64] = "";
         const char* label = "";
@@ -248,6 +249,10 @@ static void draw(void) {
         else if (r == ROW_PACING) { label = "Frame pacing"; snprintf(v, sizeof v, "< %s >", g_set.pacing ? "On" : "Off"); }
         else if (r == ROW_BUFFERS) { label = "Screen buffers"; snprintf(v, sizeof v, "< %s >", g_set.buffers ? "3 (smoother)" : "2"); }
         else if (r == ROW_GXT) { label = "Graphics thread"; snprintf(v, sizeof v, "< %s >", g_set.gxthread ? "Off" : "On"); }
+        else if (r == ROW_REUSE) {   // 0.5.1b: a test, not saved (dk_pica.c g_reuse_test)
+            static const char* k_reuse[4] = {"Off", "No kept values", "Bind textures again", "Look up state again"};
+            label = "Reuse test"; snprintf(v, sizeof v, "< %s >", k_reuse[g_reuse & 3]);
+        }
         else if (r == ROW_DESC) { label = "Texture bindings"; snprintf(v, sizeof v, "< %s >", g_set.desc_per_draw ? "Per draw" : "Shared"); }
         else if (r == ROW_GPUTEST) { static const char* gn[3] = {"Off", "Skip draws", "Flat pixels"}; label = "GPU test"; snprintf(v, sizeof v, "< %s >", gn[g_gpu_test_mode]); }
         else if (r == ROW_SKIP) { label = "Skip unseen work"; snprintf(v, sizeof v, "< %s >", g_set.noskip ? "Off" : "On"); }
@@ -353,6 +358,12 @@ u32 port_menu_input(u64 held) {
             fp_set_enabled(!g_set.noskip);
             msr_receipt("menu: skip unseen work %s", g_set.noskip ? "off" : "on");
             g_dirty = 1;
+        }
+        if ((dx || (down & HidNpadButton_A)) && g_row == ROW_REUSE) {
+            g_reuse = (g_reuse + (dx < 0 ? 3 : 1)) & 3;
+            void dkr_set_reuse_test(int t);
+            dkr_set_reuse_test(g_reuse);
+            msr_receipt("menu: reuse test %d", g_reuse);
         }
         if ((dx || (down & HidNpadButton_A)) && (g_row == ROW_DESC || g_row == ROW_STATE)) {
             if (g_row == ROW_DESC) g_set.desc_per_draw = !g_set.desc_per_draw; else g_set.state_every = !g_set.state_every;
