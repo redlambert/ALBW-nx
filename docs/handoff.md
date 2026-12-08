@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-07.
+on 2026-12-07 (0.5.1c).
 
 ## What this is
 
@@ -98,6 +98,13 @@ on 2026-12-07.
 - Reuse test row (see below), version 0.5.1b, local_build.sh restarts itself after pulling an update
 - This file and a progress-log entry
 
+0.5.1c (the zip after run005):
+- The page going down leaves TaskMainGame paused when the game's own Items screen is up
+- Gear and Items tabs offered with the map; map buttons and tabs left out while the game's Items
+  screen is up; no "all checked" fallback while some layouts were in use before
+- A held on the page is a finger held (drags work)
+- Both sticks clicked with the page up writes pNNN_page.txt (every bottom screen pane)
+
 ## Measurements so far
 
 - run001, run002 (0.5.0, overclocked): 59.8 fps nearly everywhere; hitches only on loading
@@ -110,6 +117,8 @@ on 2026-12-07.
 
 ## Open problems, in priority order
 
+0. run005 (0.5.1b): Alec reports the text flicker gone without using the Reuse test. Not yet
+   seen across a long run. If it comes back, the Reuse test row below is still in the menu
 1. Text flicker (not in upstream's known issues). In text boxes, runs of letters go blank for one
    frame, every 0.1 to 0.3 s, two- and three-line boxes alike. Alec's tests: Draw state Full or
    State uploads Every draw each remove it; GPU sync, Graphics thread, Skip unseen work do not.
@@ -129,17 +138,19 @@ on 2026-12-07.
    in MSR-nx it gave +10 to 13 fps, and run003 shows the GPU is the limit in busy scenes
 3. Speed at stock clocks and at 1.5x: needs a run on a build with the flicker fixed. Screen
    buffers 3 and the faster VRAM copies have not been judged yet
-4. Upstream known issue: bottom screen highlights on spots without a button. Needs pictures
-   (both sticks clicked) of the pages where it happens
+4. Upstream known issue: bottom screen highlights on spots without a button. 0.5.1c fixed the
+   tabs and the Items page leaks (see the progress log). Still open: pin delete button, an unplaced
+   pin, empty item slots, the 26x40 button at 0,179 on the Items page. Fix them from the
+   pNNN_page.txt pane dumps (both sticks clicked with the page up)
 5. Upstream known issue: a lost frame crossing overworld screen edges. Alec chose to leave it
    out: the game's own area-change code is the cost, not file reads
 
 ## Next step
 
-Have Alec upload the 0.5.1b zip, run the build command once, then in one session:
-- Turn the outside overclock off (check the clocks in the receipt)
-- Open text boxes and step through Reuse test 1, 2 and 3, about 10 seconds each, noting which
-  stops the flicker (and back to Off)
-- Optional in the same session: Texture bindings Shared vs Per draw in a busy place; Screen
-  buffers 3; 3D resolution 1.5x with GPU at 460 MHz and higher
-- Send the run folder and what he saw for each choice
+Have Alec upload the 0.5.1c zip, run the build command once, then in one session:
+- On the map page: check Gear and Items can be reached with the D-pad; both sticks clicked once
+  with the highlight on an empty spot (pane dump)
+- Open Items, put the page down with a minus tap while Items is up: the world should stay still
+  (no Link sounds); page up again, leave Items through the game, page down: play goes on
+- Drag an item to the Y slot with A held and the D-pad; both sticks clicked once on the Items page
+- Send the run folder and what he saw

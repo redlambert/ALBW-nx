@@ -21,7 +21,13 @@
 #include "msr_log.h"
 #include "sched.h"
 
-typedef struct { u32 holder, layout, calc; char name[40]; } Lay;   // calc: the ui frame of its last CalculateMtx
+// calc: the ui frame of its last CalculateMtx. used (0.5.1c): in use at the last build of the
+// buttons that found any layout in use (kept for the frames where the game calculates none).
+typedef struct {
+    u32 holder, layout, calc;
+    u8 used;
+    char name[40];
+} Lay;
 static Lay g_lay[256];
 static int g_nlay;
 static struct { u32 holder, sp; char name[40]; } g_lay_pend[8];
@@ -193,6 +199,7 @@ void msr_fn_hook(Cpu* c, u32 addr, int after) {
         g_lay[slot].holder = holder;
         g_lay[slot].layout = rd(holder);
         g_lay[slot].calc = 0;
+        g_lay[slot].used = 0;
         snprintf(g_lay[slot].name, sizeof g_lay[slot].name, "%s", name);
         static int logged;
         if (logged < 200) { logged++; msr_receipt("ui: the game set up layout %s", name[0] ? name : "(no name)"); }
@@ -454,25 +461,73 @@ static int cand(const char* nm) {
     size_t L = strlen(nm);
     return L >= 2 && nm[L - 1] == 'B' && strncmp(nm, "Cm_", 3);
 }
+// 0.5.1c: the game's own Items screen is up. Its layout (Gm_MainSystemItemB) is calculated while
+// it is open (run005: in use on every build while open, not in use with the map page) and its
+// panel has drawn buttons (the panel keeps alpha 0 while closed, test16). Both are asked, so a
+// panel that kept its alpha after closing cannot make the port leave the game paused.
+// Calculated in the last half second (run005 had a frame where the game calculated no layout).
+static int lay_recent(int k) {
+    return g_lay[k].calc && g_ui_frame - g_lay[k].calc <= 30;
+}
+static int game_items_open(void) {
+    for (int k = 0; k < g_nlay; k++) {
+        if (strcmp(g_lay[k].name, "Gm_MainSystemItemB")) continue;
+        u32 lay = rd(g_lay[k].holder);
+        if (lay != g_lay[k].layout || !ok(lay, 0x20) || !is_code(rd32(lay))) continue;
+        if (!lay_recent(k)) continue;
+        int saved = g_nwork;
+        g_nwork = 0;
+        g_budget = 6000;
+        walk(g_lay[k].name, rd(lay + 0x10), 0, 0);
+        int found = g_nwork;
+        g_nwork = saved;
+        if (found) return 1;
+    }
+    return 0;
+}
 static void build_targets(void) {
+    // 0.5.1c: with the game's Items screen up it covers the whole bottom screen, so the field map
+    // under it (still visible, run005: its pin stock and zoom were offered on the Items page) and
+    // the Gear and Items tabs add nothing
+    int items = game_items_open();
     g_nwork = 0;
     g_budget = 6000;   // panes looked at per build, whatever the trees hold
     // test17: only layouts the game calculated in the last few frames (Layout::CalculateMtx,
     // 0040430C): one it keeps but is not using (the item balloon in cloud run 15 memory: every
-    // pane still at its first, untouched position) has no buttons on screen. If the game
-    // calculated none at all (the hook not working), all count as before.
+    // pane still at its first, untouched position) has no buttons on screen.
     // In use: calculated in the last 3 frames, or in the 3 frames before the page opened and not
     // since (the port's pause can stop the game calculating the screens under TaskMainGame).
+    // 0.5.1c: if the game calculated none this frame, the layouts in use at the last build that
+    // found some count (run005: "all checked" put the unused item balloon's B_Decide_00 on the
+    // Items page); only if there never was one do all count, as before.
     int any_calc = 0;
-    for (int k = 0; k < g_nlay; k++) if (cand(g_lay[k].name) && in_use(k)) any_calc = 1;
+    int any_used = 0;
+    for (int k = 0; k < g_nlay; k++) {
+        if (!cand(g_lay[k].name)) continue;
+        if (in_use(k)) any_calc = 1;
+        if (g_lay[k].used) any_used = 1;
+    }
+    if (any_calc) {
+        for (int k = 0; k < g_nlay; k++) g_lay[k].used = cand(g_lay[k].name) && in_use(k);
+    }
+    int filter = any_calc || any_used;
     char skipped[200]; skipped[0] = 0;
-    int map_ok = map_shown();
+    int map_ok = map_shown() && !items;
     for (int k = 0; k < g_nlay; k++) {
         const char* nm = g_lay[k].name;
         if (!cand(nm)) continue;
         u32 lay = rd(g_lay[k].holder);
         if (lay != g_lay[k].layout || !ok(lay, 0x20) || !is_code(rd32(lay))) continue;   // gone
-        if (any_calc && !in_use(k) && !(is_map(nm) && map_ok)) {   // test18: the map's own (run029 left them out while the page was up)
+        int base = !strcmp(nm, "Gm_MainSystemBaseB");   // the Gear and Items tabs under the map
+        int used = any_calc ? in_use(k) : g_lay[k].used;
+        int keep;
+        if (items && (is_map(nm) || base)) keep = 0;
+        else if (!filter || used) keep = 1;
+        // test18: the map's own (run029 left them out while the page was up). 0.5.1c: the tabs
+        // too, shown with the map (run005: left out as not in use, so Items, which the game's
+        // lamp tutorial points at, could only be reached by touch)
+        else keep = (is_map(nm) || base) && map_ok;
+        if (!keep) {
             size_t L = strlen(skipped);
             if (L + strlen(nm) + 3 < sizeof skipped) snprintf(skipped + L, sizeof skipped - L, "%s%s", L ? ", " : "", nm);
             continue;
@@ -488,14 +543,73 @@ static void build_targets(void) {
     u32 h = 2166136261u;
     for (int k = 0; k < g_nwork; k++) h = (h ^ (u32)(g_work[k].x * 7919 + g_work[k].y * 31 + g_work[k].w)) * 16777619u;
     static int logged;
-    if (h != last && logged < 40) {
+    if (h != last && logged < 80) {
         last = h;
         logged++;
-        msr_receipt("ui: bottom screen buttons (%d)%s%s%s:", g_nwork, any_calc ? "" : " (the game calculated no layouts: all checked)",
-                    skipped[0] ? "; layouts not in use: " : "", skipped);
+        const char* how = any_calc ? "" : any_used ? " (the game calculated no layouts: the last ones in use)" : " (the game calculated no layouts: all checked)";
+        msr_receipt("ui: bottom screen buttons (%d)%s%s%s%s:", g_nwork, how, items ? "; the game's Items screen is up" : "",
+                    skipped[0] ? "; layouts not used: " : "", skipped);
         for (int k = 0; k < g_nwork; k++)
             msr_receipt("  %s %s at %d,%d size %dx%d", g_work[k].layout, g_work[k].pane, g_work[k].x, g_work[k].y, g_work[k].w, g_work[k].h);
     }
+}
+
+// 0.5.1c: the bottom screen's layouts pane by pane, into a file (both sticks clicked with the page
+// up, main_nx.c), so the next fixes to the highlight are made from what the game has, not guesses:
+// every pane's name, kind (vtable), visible flag, alphas, base position and place on the screen.
+static char g_dump_path[200];
+static volatile int g_dump_want;
+void albw_ui_request_dump(const char* path) {
+    if (g_dump_want) return;
+    snprintf(g_dump_path, sizeof g_dump_path, "%s", path);
+    g_dump_want = 1;
+}
+static int g_dump_lines;
+static void dump_pane(FILE* f, u32 pane, int depth) {
+    if (depth > 16 || g_dump_lines >= 40000 || !pane_ok(pane)) return;
+    g_dump_lines++;
+    char nm[24];
+    str_at(pane + 0x80, nm, sizeof nm);
+    Rect r = pane_rect(pane);
+    u32 vt = rd32(pane);
+    const char* kind = vt == 0x006F01C0u ? "bounding" : vt == 0x006F00ECu ? "picture" : vt == 0x006F0090u ? "window" : vt == 0x006C6380u ? "text" : "other";
+    fprintf(f, "%*s%s %s vt %08X flags %02X alpha %02X %02X base %02X at %.0f,%.0f size %.0fx%.0f\n",
+            depth * 2, "", nm[0] ? nm : "(no name)", kind, vt, rd8(pane + 0x44), rd8(pane + 0x45), rd8(pane + 0x46),
+            rd8(pane + 0x47), r.x, r.y, r.w, r.h);
+    u32 n = rd32(pane + 0x10);
+    u32 link = rd32(pane + 0x14);
+    u32 head = pane + 0x14;
+    for (u32 i = 0; i < n && i < 256 && link && link != head; i++) {
+        dump_pane(f, link - 4, depth + 1);
+        link = rd(link);
+    }
+}
+static void write_dump(void) {
+    FILE* f = fopen(g_dump_path, "w");
+    if (!f) {
+        msr_receipt("ui: could not write %s", g_dump_path);
+        return;
+    }
+    g_dump_lines = 0;
+    fprintf(f, "albw-nx bottom screen layouts at ui frame %u (game's Items screen %s, field map shown %s)\n",
+            g_ui_frame, game_items_open() ? "up" : "not up", map_shown() ? "yes" : "no");
+    fprintf(f, "\nbuttons the highlight offers now (%d):\n", g_ntgt);
+    for (int k = 0; k < g_ntgt; k++)
+        fprintf(f, "  %s %s at %d,%d size %dx%d\n", g_tgt[k].layout, g_tgt[k].pane, g_tgt[k].x, g_tgt[k].y, g_tgt[k].w, g_tgt[k].h);
+    for (int k = 0; k < g_nlay; k++) {
+        u32 lay = rd(g_lay[k].holder);
+        int current = lay == g_lay[k].layout && ok(lay, 0x20) && is_code(rd32(lay));
+        u32 age = g_lay[k].calc ? g_ui_frame - g_lay[k].calc : 0;
+        char when[40];
+        if (g_lay[k].calc) snprintf(when, sizeof when, "calculated %u frames ago", age);
+        else snprintf(when, sizeof when, "never calculated");
+        fprintf(f, "\nlayout %s (slot %d): %s, %s, %s, in use %d, last used %d\n",
+                g_lay[k].name, k, cand(g_lay[k].name) ? "bottom screen" : "not bottom screen", current ? "current" : "gone",
+                when, in_use(k), g_lay[k].used);
+        if (current && cand(g_lay[k].name)) dump_pane(f, rd(lay + 0x10), 1);
+    }
+    fclose(f);
+    msr_receipt("ui: bottom screen layouts written to %s (%d panes)", g_dump_path, g_dump_lines);
 }
 
 // Once per 3DS frame, on the game's side (between its threads).
@@ -541,11 +655,26 @@ void albw_ui_tick(void) {
             g_paused_by_us = 1;
         }
     } else if (g_paused_by_us) {
-        if (t && (rd32(node + 0x44) == 1 || rd32(node + 0x44) == 3)) wr32(node + 0x44, 0);
+        // 0.5.1c: the game pauses TaskMainGame the same way (flags 3) for its own Items and Gear
+        // screens, so the flags cannot tell whose pause it is. run005: the page went down while the
+        // game's Items screen (its lamp tutorial) was up, the port cleared the flags, and the world
+        // ran under the game's still menu picture (Link heard moving, the top screen frozen on
+        // "Equip your items."). Now, with the game's Items screen up, the pause is left to the game,
+        // which clears it when its screen closes.
+        u32 f = t ? rd32(node + 0x44) : 0;
+        if (t && game_items_open()) {
+            msr_receipt("ui: the page went down with the game's Items screen up: TaskMainGame left paused for the game (flags %u)", f);
+        } else {
+            if (t && (f == 1 || f == 3)) wr32(node + 0x44, 0);
+            msr_receipt("ui: resumed the game's TaskMainGame (flags were %u)", f);
+        }
         g_paused_by_us = 0;
-        msr_receipt("ui: resumed the game's TaskMainGame");
     }
     if (g_page) build_targets();
+    if (g_dump_want) {
+        write_dump();
+        g_dump_want = 0;
+    }
 }
 
 int albw_ui_gameplay(void) { return g_gameplay; }

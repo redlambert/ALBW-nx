@@ -2,6 +2,35 @@
 
 Newest first.
 
+## 2026-12-07: 0.5.1c, the bottom screen page and the game's own Items screen
+
+- run005 (0.5.1b, CPU 1581 and GPU 460 MHz from an outside tool, Reuse test never changed, 3D
+  screen 1.5x from 330 s): Alec reports the text flicker gone. New game to the lamp. He was stuck
+  on the top screen's "Equip your items." with Link heard moving. Receipt and three capture videos
+  (every frame compared): the page went up at 348.5 s (port paused TaskMainGame, flags 3), Items
+  was opened by touch, the page went down at about 408 s and the port cleared the flags while the
+  game's own Items screen (its lamp tutorial) was up. On the top screen after that only the hearts
+  changed: the game world ran under the game's still menu picture. The Lamp description box
+  flashed on the top screen for single capture frames then (theory: the same cause).
+- Fix: the page going down leaves TaskMainGame paused when the game's Items screen is up
+  (Gm_MainSystemItemB calculated in the last half second and its panel has drawn buttons); the
+  game clears it when its screen closes. Receipt lines "left paused for the game" or "resumed
+  ... (flags were N)".
+- Highlight (Alec's 9 pictures, all matched to receipt button lists): the Gear and Items tabs
+  (Gm_MainSystemBaseB) were left out as not in use, so Items, which the tutorial points at, needed
+  a touch. Now they count like the map's own layouts while the map is shown. With the game's Items
+  screen up, the map's buttons (pin stock, zoom, pins) and the tabs are left out (they were offered
+  on the Items page). A frame where the game calculated no layout used all layouts and offered the
+  unused item balloon's B_Decide_00: now the layouts in use at the last build count.
+- Not fixed yet (need the game's panes): the pin delete button (Gm_PinMenuWindow B_PinBtnDelete_00)
+  and a pin (Gm_PinSticked B_PinL_00) offered on the map where nothing is drawn, empty item slots,
+  and Gm_MainSystemItemB's B_Btn_00 at 0,179 (26x40) at the left edge. Both sticks clicked with the
+  page up now also writes pNNN_page.txt: every bottom screen layout pane by pane.
+- A on the page is a finger held while A is held (6 frames at least); moving the highlight with A
+  held slides the finger 12 pixels a frame, so drags (an item onto the Y slot) work.
+- Seen, not changed: two fragment shaders took 45 s from request to ready (366 to 411 s) while
+  others compiled in about 0.1 s.
+
 ## 2026-12-07: 0.5.1b, the Reuse test row (text flicker not found yet)
 
 - run004 (0.5.1, CPU 1581 and GPU 460 MHz from an outside tool, Texture bindings Shared by

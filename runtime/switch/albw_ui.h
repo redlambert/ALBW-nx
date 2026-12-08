@@ -16,3 +16,5 @@ void albw_ui_set_page(int open);
 void albw_ui_set_pause_mode(int mode);
 // The buttons on the bottom screen now (copied out; returns how many, at most max).
 int albw_ui_targets(UiTarget* out, int max);
+// 0.5.1c: write every bottom screen layout's panes to path at the next 3DS frame (for the highlight).
+void albw_ui_request_dump(const char* path);

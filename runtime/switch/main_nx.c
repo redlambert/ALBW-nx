@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.5.1b"
+#define MSR_VERSION "0.5.1c"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -739,14 +739,26 @@ int msr_keyboard(const u16* hint, const u16* initial, int max_len, u16* out, int
 // between the buttons the game shows there (switch/albw_ui.c reads them from the game's layouts), A
 // taps the highlighted one as a finger would, B goes to the game as its B. Touch works as always.
 // While the page is up the stick, D-pad and A do not reach the game.
-static int g_tap_frames;
+// 0.5.1c: A is a finger held on the highlighted button for as long as A is held (6 frames at
+// least, as the old tap), and moving the highlight while A is held slides the finger to the new
+// button, so the game's drags (an item onto the Y slot) work without touching the screen.
+static int g_finger;          // the finger is down
+static int g_finger_held;     // A is still held
+static int g_finger_frames;   // frames since it went down
+static float g_finger_x, g_finger_y;
 // Returns the 3DS button bits the page keeps from the game (applied before they reach it).
 static u32 page_input(u64 held) {
     static u64 prev;
     static int was_open;
     u64 down = held & ~prev;
     prev = held;
-    if (!g_map_view || g_menu_open || g_set.layout != LAYOUT_TOP_ONLY) { g_hl.on = 0; g_tap_frames = 0; was_open = 0; return 0; }
+    if (!g_map_view || g_menu_open || g_set.layout != LAYOUT_TOP_ONLY) {
+        g_hl.on = 0;
+        g_finger = 0;
+        g_finger_held = 0;
+        was_open = 0;
+        return 0;
+    }
     UiTarget t[64];
     int n = albw_ui_targets(t, 64);
     // keep the highlight on the same button when the set changes (nearest centre), else the first
@@ -781,21 +793,48 @@ static u32 page_input(u64 held) {
         }
         if (best >= 0) g_hl.t = t[best];
     }
-    if ((down & HidNpadButton_A) && g_hl.on) {
-        g_tap_frames = 6;
+    if ((down & HidNpadButton_A) && g_hl.on && !g_finger) {
+        g_finger = 1;
+        g_finger_frames = 0;
+        g_finger_x = (float)(g_hl.t.x + g_hl.t.w / 2);
+        g_finger_y = (float)(g_hl.t.y + g_hl.t.h / 2);
         static int logged;
-        if (logged < 100) { logged++; msr_receipt("ui: tapped %s %s at %d,%d", g_hl.t.layout, g_hl.t.pane, g_hl.t.x + g_hl.t.w / 2, g_hl.t.y + g_hl.t.h / 2); }
+        if (logged < 100) {
+            logged++;
+            msr_receipt("ui: finger down (A) on %s %s at %d,%d", g_hl.t.layout, g_hl.t.pane, g_hl.t.x + g_hl.t.w / 2, g_hl.t.y + g_hl.t.h / 2);
+        }
     }
+    g_finger_held = (held & HidNpadButton_A) != 0;
     // the stick, D-pad and A stay with the page (B and the rest go to the game)
     return 0xF0u | (g_hl.on ? 1u : 0u);
 }
 // The A tap: a finger on the highlighted button's centre for a few frames (after the real touch).
+// 0.5.1c: the finger follows the highlight 12 pixels a frame (a drag the game can follow).
 static void page_touch(void) {
-    if (g_tap_frames <= 0) return;
-    g_tap_frames--;
-    msr_touch_x = (u16)(g_hl.t.x + g_hl.t.w / 2);
-    msr_touch_y = (u16)(g_hl.t.y + g_hl.t.h / 2);
-    msr_touch_down = g_tap_frames > 0;
+    if (!g_finger) return;
+    if (!g_finger_held && g_finger_frames >= 6) {
+        g_finger = 0;
+        static int logged;
+        if (logged < 100) {
+            logged++;
+            msr_receipt("ui: finger up at %d,%d after %d frames", (int)g_finger_x, (int)g_finger_y, g_finger_frames);
+        }
+        return;
+    }
+    g_finger_frames++;
+    float tx = (float)(g_hl.t.x + g_hl.t.w / 2);
+    float ty = (float)(g_hl.t.y + g_hl.t.h / 2);
+    float dx = tx - g_finger_x;
+    float dy = ty - g_finger_y;
+    if (dx > 12) dx = 12;
+    if (dx < -12) dx = -12;
+    if (dy > 12) dy = 12;
+    if (dy < -12) dy = -12;
+    g_finger_x += dx;
+    g_finger_y += dy;
+    msr_touch_x = (u16)g_finger_x;
+    msr_touch_y = (u16)g_finger_y;
+    msr_touch_down = 1;
 }
 
 static void input_poll(void) {
@@ -868,6 +907,11 @@ static void input_poll(void) {
         if (both && !was && !g_out_shot) {
             snprintf(g_out_shot_tag, sizeof g_out_shot_tag, "p%03d", (int)((msr_now_ns() - g_start_ns) / 1000000000ull));
             g_out_shot = 1;
+            if (g_map_view) {   // 0.5.1c: with the page up, its layouts pane by pane too (albw_ui.c)
+                char lp[200];
+                snprintf(lp, sizeof lp, "%s/%s_page.txt", g_run_dir, g_out_shot_tag);
+                albw_ui_request_dump(lp);
+            }
             if (g_set.scale && g_debug) {   // and the renderer's own images on the way (dk_pica.c dump_all)
                 char pre[200];
                 snprintf(pre, sizeof pre, "%s/%s", g_run_dir, g_out_shot_tag);
