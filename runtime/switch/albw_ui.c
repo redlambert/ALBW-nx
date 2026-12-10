@@ -334,7 +334,8 @@ static int drawn_art(u32 pane, int depth, Rect* near, float* area) {
     if (depth > 5 || !pane_ok(pane) || !(rd8(pane + 0x44) & 1)) return 0;
     // 0.5.1e: art of size 0 draws nothing (run006: the Items page's slide button, N_Btn_00 and its
     // P_Btn_00 both 0x0, was offered at the left edge and in the middle)
-    if (is_art(rd32(pane)) && rd8(pane + 0x46) && rdf(pane + 0x3C) > 0.5f && rdf(pane + 0x40) > 0.5f) {
+    // (0.5.1f: by its size on the screen; run008's slide button has a size but is scaled to 0x0)
+    if (is_art(rd32(pane)) && rd8(pane + 0x46) && pane_rect(pane).w > 0.5f && pane_rect(pane).h > 0.5f) {
         if (!near) return 1;
         *area += overlap(*near, pane_rect(pane));
     }
@@ -382,6 +383,9 @@ static u32 find_named(u32 pane, const char* name, int depth) {
     }
     return 0;
 }
+// 0.5.1f: if no slot shows its Item_00 while some are empty, every slot is offered again (the slot
+// rule is read from empty slots only; a slot holding an item has not been seen in a pane dump yet)
+static int g_all_slots, g_slots_empty, g_slots_full, g_in_ybtn;
 static int button_drawn(u32 parent, u32 btn, Rect r) {
     char pn[24], st[24];
     g_art_budget = 600;
@@ -390,10 +394,17 @@ static int button_drawn(u32 parent, u32 btn, Rect r) {
         // slots), while the slot's frame is always drawn
         char par[24];
         str_at(parent + 0x80, par, sizeof par);
-        if (!strncmp(par, "L_ItemPanel", 11)) {
+        if (!strncmp(par, "L_ItemPanel", 11) && !g_all_slots) {
             u32 item = find_named(parent, "Item_00", 0);
-            if (item && !(rd8(item + 0x44) & 1)) return 0;
+            if (item && !(rd8(item + 0x44) & 1)) {
+                g_slots_empty++;
+                return 0;
+            }
+            g_slots_full++;
         }
+        // 0.5.1f: the Y slot is where an item is put, so it counts whenever the Items screen is up,
+        // empty or not
+        if (g_in_ybtn) return 1;
     }
     str_at(btn + 0x80, pn, sizeof pn);
     stem(pn, st, sizeof st);
@@ -454,11 +465,16 @@ static void walk(const char* lay, u32 pane, u32 parent, int depth) {
             }
         }
     }
+    char me[24];
+    str_at(pane + 0x80, me, sizeof me);
+    int was_y = g_in_ybtn;
+    if (!strcmp(me, "L_Ybtn_00")) g_in_ybtn = 1;
     u32 n = rd32(pane + 0x10), link = rd32(pane + 0x14), head = pane + 0x14;
     for (u32 i = 0; i < n && i < 128 && link && link != head && g_budget > 0; i++) {
         walk(lay, link - 4, pane, depth + 1);
         link = rd(link);
     }
+    g_in_ybtn = was_y;
 }
 
 static u32 g_open_frame;   // the ui frame the page opened
@@ -517,7 +533,7 @@ static int game_items_open(void) {
 static int tree_drawn(u32 pane, int depth) {
     if (--g_art_budget < 0) return 0;
     if (depth > 8 || !pane_ok(pane) || !(rd8(pane + 0x44) & 1) || !rd8(pane + 0x45) || !rd8(pane + 0x46)) return 0;
-    if (is_art(rd32(pane)) && rdf(pane + 0x3C) > 0.5f && rdf(pane + 0x40) > 0.5f) return 1;
+    if (is_art(rd32(pane)) && pane_rect(pane).w > 0.5f && pane_rect(pane).h > 0.5f) return 1;
     u32 n = rd32(pane + 0x10);
     u32 link = rd32(pane + 0x14);
     u32 head = pane + 0x14;
@@ -539,7 +555,17 @@ static void build_targets(void) {
         // 0.5.1e: with the game's Items screen up it covers the whole bottom screen: its own
         // buttons only, whether the game calculated it lately or not
         u32 lay = rd(g_lay[g_items_slot].holder);
+        g_all_slots = 0;
+        g_slots_empty = 0;
+        g_slots_full = 0;
         walk(g_lay[g_items_slot].name, rd(lay + 0x10), 0, 0);
+        if (!g_slots_full && g_slots_empty) {
+            g_nwork = 0;
+            g_budget = 6000;
+            g_all_slots = 1;
+            walk(g_lay[g_items_slot].name, rd(lay + 0x10), 0, 0);
+            g_all_slots = 0;
+        }
         any_calc = 1;
     } else {
         // test17: only layouts the game calculated in the last few frames (Layout::CalculateMtx,
@@ -601,7 +627,7 @@ static void build_targets(void) {
     static int logged;
     if (logged >= 200) return;
     logged++;
-    const char* how = items ? "; the game's Items screen is up" : any_calc ? "" : any_used ? " (the game calculated no layouts: the last ones in use)" : " (the game calculated no layouts: all checked)";
+    const char* how = items ? (g_slots_full ? "; the game's Items screen is up" : "; the game's Items screen is up, no slot shows an item: all slots") : any_calc ? "" : any_used ? " (the game calculated no layouts: the last ones in use)" : " (the game calculated no layouts: all checked)";
     msr_receipt("ui: bottom screen buttons (%d)%s%s%s:", g_nwork, how, skipped[0] ? "; layouts not used: " : "", skipped);
     for (int k = 0; k < g_nwork; k++)
         msr_receipt("  %s %s at %d,%d size %dx%d", g_work[k].layout, g_work[k].pane, g_work[k].x, g_work[k].y, g_work[k].w, g_work[k].h);
@@ -710,6 +736,7 @@ static void write_dump(void) {
 static char g_want[96];
 static volatile int g_want_set;
 static volatile int g_port_opened;
+static volatile int g_by_port;   // 0.5.1f: the page that just went up was the port's
 static u32 g_port_wrote = 0xFFFFFFFFu;   // the flags value the port wrote this frame (seen next frame)
 static void want_page(const char* why) {
     if (g_want_set) return;
@@ -726,7 +753,10 @@ static void watch_bottom_wants(int items) {
     static int items_frames;
     if (!g_page && items) items_frames++;
     else items_frames = 0;
-    if (items_frames == 30) want_page("the game's Items screen is up");
+    // 0.5.1f: not any more. run008: the panel is drawn with alpha at the start of play (14 s) and
+    // while an item is got (the item drops into the grid), so the page went up, the port paused
+    // TaskMainGame and the lamp's "got" sequence stopped for good
+    (void)items_frames;
     static int logged;
     for (int k = 0; k < g_nlay; k++) {
         const char* nm = g_lay[k].name;
@@ -809,7 +839,17 @@ void albw_ui_tick(void) {
     }
     int items_now = t && game_items_open();
     if (t) watch_bottom_wants(items_now);
-    int want = t && g_page && g_pause_mode;
+    // 0.5.1f: the port pauses TaskMainGame only for a page the player opened while the game's own
+    // Items screen is not up: a page the port opened, or one opened while the game runs its own
+    // bottom screen (an item being got), leaves the game running (run008)
+    static int was_page, no_pause;
+    if (g_page && !was_page) {
+        no_pause = g_by_port || items_now;
+        if (no_pause) msr_receipt("ui: page up without pausing the game (%s)", g_by_port ? "the port opened it" : "the game's Items screen is up");
+        g_by_port = 0;
+    }
+    was_page = g_page;
+    int want = t && g_page && g_pause_mode && !no_pause;
     if (want) {
         u32 f = rd32(node + 0x44);
         u32 set = g_pause_mode == 2 ? 3 : 1;
@@ -859,6 +899,7 @@ void albw_ui_set_page(int open) {
 // 0.5.1e: the port opened the page itself (port_menu.c): a dump of that moment.
 void albw_ui_page_opened_by_port(void) {
     g_port_opened = 1;
+    g_by_port = 1;
 }
 void albw_ui_set_pause_mode(int mode) { g_pause_mode = mode; }
 int albw_ui_targets(UiTarget* out, int max) {

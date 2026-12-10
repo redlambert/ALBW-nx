@@ -428,10 +428,10 @@ u32 port_menu_input(u64 held) {
     if (single && albw_ui_gameplay() && !g_map_view && !g_menu_open) {   // 0.5.1e: the game wants the bottom screen
         char why[96];
         if (albw_ui_page_wanted(why, sizeof why)) {
+            albw_ui_page_opened_by_port();   // first, so the game side sees it with the page
             g_map_view = 1;
             albw_ui_set_page(1);
             msr_receipt("ui: bottom screen page opened by the port: %s", why);
-            albw_ui_page_opened_by_port();
         }
     }
     u32 b = 0;

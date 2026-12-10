@@ -71,6 +71,8 @@ static u64 g_qlock_wait_max_ns;   // switch-test5: the longest wait for the queu
 u64 dkr_qlock_stat(void) { u64 v = g_qlock_wait_max_ns; g_qlock_wait_max_ns = 0; return v; }
 static const DkShader* vs_select(void);
 static const DkShader* fs_select(int* ez);
+static void fs_compile_poll(void);   // 0.5.1f: also from every draw
+static volatile unsigned g_jobs_live;
 
 // The dynamic area (vertex data, uploads, descriptors) is used as four segments in turn. When one
 // fills up, what was recorded so far is submitted with a fence, and the next segment is used once
@@ -1459,6 +1461,10 @@ static int dk_draw(int indexed) {
     }
 
     u64 ph_t = armGetSystemTick();
+    // 0.5.1f: finished compiles are installed from every draw while any are running, not only
+    // from shader lookups: a draw that reuses the draw before's translation looks up no shader,
+    // so run008 installed one 2906 ms after it finished (the page up, the game paused)
+    if (g_jobs_live) fs_compile_poll();
     int eligible = g_xlate_mode && g_x.valid && g_state_valid && g_state_cache && g_x.sv == pica_state_version &&
                    g_x.lutv == pica_lut_version && g_x.progv == pica_program_version && g_x.gxs == g_gx_serial && g_x.scale == g_scale &&
                    g_x.cva == cva && g_x.dva == dva && g_x.W == W && g_x.H == H;
@@ -2458,6 +2464,13 @@ static const DkShader* fs_select(int* ez) {
     u64 key = base ^ (want_ez ? EZ_BIT : 0);
     if (g_jobs_live) fs_compile_poll();
     if (seen_version != g_force_version) { seen_version = g_force_version; last = 0; }
+    {   // 0.5.1f: a newly installed shader is looked up again (the vertex side already did this)
+        static unsigned seen_rt;
+        if (seen_rt != g_rt_version) {
+            seen_rt = g_rt_version;
+            last = 0;
+        }
+    }
     if (last && key == last_key) {
         if (last == &g_fsh) { g_fs_misses++; led_add(LED_FS_MISS, 1); } else g_fs_hits++;
         *ez = last_ez;
@@ -2558,6 +2571,7 @@ static int rt_install(u64 key, const u8* dksh, u32 size) {
     g_rt_n++;
     g_rt_pos = pos + size;
     g_rt_version++;
+    g_x.valid = 0;   // 0.5.1f: a kept translation may hold the stand-in this replaces
     return 1;
 }
 

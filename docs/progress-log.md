@@ -2,6 +2,23 @@
 
 Newest first.
 
+## 2026-12-09: 0.5.1f, the softlock on getting the lamp
+
+- run008 (0.5.1e) and Alec's video: on getting the lamp (Gm_GetWindowSilverT at 42 s) the port
+  opened the page itself ("the game's Items screen is up") and paused TaskMainGame. The game draws
+  its Items panel while an item is got (and at 14 s, at the start of play, where it also opened
+  the page), so N_Window_00's alpha is not "open". With TaskMainGame paused the got sequence never
+  finished; the page's only button was the invisible slide button (scaled to 0x0, its size kept),
+  so A went to the page and not to the game. Nothing could move.
+- 0.5.1f: the page no longer opens itself for the Items panel (the Gm_Explain tutorial trigger
+  stays). A page the port opens, or one opened while the game's Items panel is drawn, does not
+  pause TaskMainGame. Zero size is judged on the screen (the slide button is gone), so with no
+  button on the page A goes to the game. The Y slot counts whenever the Items screen is up (where
+  an item is put); if no slot shows its Item_00 while some are empty, all slots are offered.
+- Shaders: run008 installed a finished compile 2906 ms late (the draws reused the draw before's
+  translation and looked up no shader). Now installed from every draw while compiles run, the kept
+  translation and the fragment shader cache start over when one is installed.
+
 ## 2026-12-07: 0.5.1e, the lamp tutorial and the Items page highlight
 
 - run006 (0.5.1d, outside overclock still on): new game to the lamp. Three capture videos (every
