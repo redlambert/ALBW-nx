@@ -2,6 +2,23 @@
 
 Newest first.
 
+## 2026-12-09: 0.5.1h, a right stick pointer on the bottom screen page
+
+- Other ports (Kid Icarus: Uprising recomps, DraStic, Tanuki3DS, BizHawk) reach touch screens from a
+  controller with a stick-driven pointer; ALBW-nx only had the highlight jumping between touch areas
+  read from the game's layouts, which misses or invents buttons on screens its rules don't know.
+  Alec chose to add the pointer.
+- 0.5.1h: on the page the right stick (unused by ALBW) moves a yellow cross over the bottom screen,
+  0.5 to 7 pixels a frame by tilt. ZL or ZR puts the finger down there for as long as it is held,
+  and the finger follows the pointer (drags). A stays the game's A while the pointer is showing (A
+  as the trigger would have blocked messages on the top screen). ALBW does not read ZL, ZR or a
+  second stick: on a 3DS they come only through the ir:rst or ir:USER services, and the game opened
+  neither in run005, run006 or run008 (APT, ndm, cfg, fs, hid, ptm, gsp, dsp, cecd only). The
+  button under the pointer gets a thin frame. The D-pad or left stick go back to the highlight,
+  starting from the button nearest the pointer. Receipt: "pointer on", "finger down (ZL or ZR) at
+  the pointer x,y, on LAYOUT PANE".
+- 0.5.1g's fixes are in the same zip (it was not uploaded on its own).
+
 ## 2026-12-09: 0.5.1g, side effects of the page changes checked
 
 - Review of 0.5.1c to 0.5.1f against run008's pane dumps, for glitches in normal play:

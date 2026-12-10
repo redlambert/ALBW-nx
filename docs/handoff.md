@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-07 (0.5.1g).
+on 2026-12-07 (0.5.1h).
 
 ## What this is
 
@@ -150,7 +150,7 @@ on 2026-12-07 (0.5.1g).
 
 ## Next step
 
-Have Alec upload the 0.5.1g zip, run the build command once, then from a save before the lamp (or a
+Have Alec upload the 0.5.1h zip, run the build command once, then from a save before the lamp (or a
 new game) get the lamp and equip it with the D-pad and A only. Check in the receipt: no page
 opened by the port on the Items panel, "page up without pausing", the Gm_Explain lines, the Items
 page button list (slots, "all slots", Y slot), the highlight moves, the shader install times.
@@ -165,5 +165,5 @@ page button list (slots, "all slots", Y slot), the highlight moves, the shader i
 - ALBW-nx today: the highlight jumps between the game's touch areas read from its layouts (fast, but
   every screen's invisible areas need rules). Recommended next: a right-stick pointer on the page
   as well (the right stick is unused), so every touch spot is reachable even where the highlight
-  rules miss. Waiting on Alec's yes
+  rules miss. Alec said yes: in 0.5.1h
 

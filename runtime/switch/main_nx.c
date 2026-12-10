@@ -6,13 +6,14 @@
 #include <deko3d.h>
 #include <malloc.h>
 #include <pthread.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.5.1g"
+#define MSR_VERSION "0.5.1h"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -94,6 +95,15 @@ static DkMemBlock g_yellow_mem;
 static DkImage g_yellow;   // test15: the highlight frame's colour (8x8, blitted as thin strips)
 #include "albw_ui.h"
 static struct { int on; UiTarget t; } g_hl;   // test15: the highlighted button of the bottom screen page
+// 0.5.1h: the right stick pointer on the page. It moves freely over the bottom screen (320x240),
+// slowly near the centre of the stick and fast at full tilt; ZL or ZR puts the finger down where
+// it is (held while the button is held, so it drags as the stick moves). ALBW never reads ZL, ZR
+// or a second stick (those reach a 3DS game only through the ir:rst or ir:USER services, which it
+// never opened in run005, run006 or run008), so they cannot clash with the game; A stays the
+// game's A while the pointer is in use. The D-pad or left stick go back to the highlight. hover:
+// the button under the pointer, framed thinly so it shows what ZL or ZR would touch.
+static struct { int on; float x, y; int hover_on; UiTarget hover; } g_ptr;
+static int g_finger;   // the page's finger is down (page_input, below)
 static DkShader g_hud_vsh, g_hud_fsh;
 static DkCmdBuf g_cmd;
 static u32* g_upload;   // CPU-visible staging: top 400x240 then bottom 320x240, RGBA8
@@ -468,16 +478,48 @@ static void present(void) {
         DkImageRect md = {FB_W - 40 - 8 - 288, FB_H - 8 - 216, 0, 288, 216, 1};   // 0.9x, inside the top screen's right edge
         dkCmdBufBlitImage(g_cmd, &sv[1], &bs, &fbv, &md, DkBlitFlag_FilterLinear, 0);
     }
-    // test15 highlight: the selected button of the bottom screen page, a yellow frame
-    if (br.w && g_hl.on) {
-        int sx = br.x + g_hl.t.x * br.w / 320, sy = br.y + g_hl.t.y * br.h / 240;
-        int sw = g_hl.t.w * br.w / 320, sh = g_hl.t.h * br.h / 240, th = 4;
+    // test15 highlight: the selected button of the bottom screen page, a yellow frame.
+    // 0.5.1h: with the right stick pointer in use, the pointer instead (a yellow cross, a square in
+    // its middle while the finger is down) and a thin frame round the button under it.
+    if (br.w && (g_hl.on || g_ptr.on)) {
         DkImageView yv;
         dkImageViewDefaults(&yv, &g_yellow);
         DkImageRect ys = {0, 0, 0, 8, 8, 1};
-        int edges[4][4] = {{sx - th, sy - th, sw + 2 * th, th}, {sx - th, sy + sh, sw + 2 * th, th}, {sx - th, sy, th, sh}, {sx + sw, sy, th, sh}};
-        for (int k = 0; k < 4; k++) {
-            int x = edges[k][0], y = edges[k][1], w = edges[k][2], h = edges[k][3];
+        int bars[8][4];
+        int nb = 0;
+        const UiTarget* ft = 0;
+        int th = 4;
+        if (g_ptr.on) {
+            if (g_ptr.hover_on) {
+                ft = &g_ptr.hover;
+                th = 2;
+            }
+            int px = br.x + (int)g_ptr.x * br.w / 320;
+            int py = br.y + (int)g_ptr.y * br.h / 240;
+            int arm = 14, gap = 5, w = 4;
+            int bars_c[4][4] = {{px - gap - arm, py - w / 2, arm, w}, {px + gap, py - w / 2, arm, w},
+                                {px - w / 2, py - gap - arm, w, arm}, {px - w / 2, py + gap, w, arm}};
+            for (int k = 0; k < 4; k++) {
+                memcpy(bars[nb], bars_c[k], sizeof bars[nb]);
+                nb++;
+            }
+            if (g_finger) {
+                int sq[4] = {px - 4, py - 4, 8, 8};
+                memcpy(bars[nb], sq, sizeof sq);
+                nb++;
+            }
+        } else ft = &g_hl.t;
+        if (ft) {
+            int sx = br.x + ft->x * br.w / 320, sy = br.y + ft->y * br.h / 240;
+            int sw = ft->w * br.w / 320, sh = ft->h * br.h / 240;
+            int edges[4][4] = {{sx - th, sy - th, sw + 2 * th, th}, {sx - th, sy + sh, sw + 2 * th, th}, {sx - th, sy, th, sh}, {sx + sw, sy, th, sh}};
+            for (int k = 0; k < 4 && nb < 8; k++) {
+                memcpy(bars[nb], edges[k], sizeof bars[nb]);
+                nb++;
+            }
+        }
+        for (int k = 0; k < nb; k++) {
+            int x = bars[k][0], y = bars[k][1], w = bars[k][2], h = bars[k][3];
             if (x < 0) { w += x; x = 0; }
             if (y < 0) { h += y; y = 0; }
             if (x + w > FB_W) w = FB_W - x;
@@ -743,6 +785,7 @@ int msr_keyboard(const u16* hint, const u16* initial, int max_len, u16* out, int
 // least, as the old tap), and moving the highlight while A is held slides the finger to the new
 // button, so the game's drags (an item onto the Y slot) work without touching the screen.
 static int g_finger;          // the finger is down
+static int g_finger_ptr;      // 0.5.1h: it went down at the right stick pointer (it follows the pointer)
 static int g_finger_held;     // A is still held
 static int g_finger_frames;   // frames since it went down
 static float g_finger_x, g_finger_y;
@@ -754,6 +797,7 @@ static u32 page_input(u64 held) {
     prev = held;
     if (!g_map_view || g_menu_open || g_set.layout != LAYOUT_TOP_ONLY) {
         g_hl.on = 0;
+        g_ptr.on = 0;
         g_finger = 0;
         g_finger_held = 0;
         was_open = 0;
@@ -781,6 +825,60 @@ static u32 page_input(u64 held) {
     int dir = (down & HidNpadButton_Right) ? 1 : (down & HidNpadButton_Left) ? 2 : (down & HidNpadButton_Up) ? 3 : (down & HidNpadButton_Down) ? 4 : 0;
     if (!dir && sd && sd != stick_dir) dir = sd;
     stick_dir = sd;
+    {   // 0.5.1h: the right stick pointer
+        HidAnalogStickState r = padGetStickPos(&g_pad, 1);
+        float fx = (float)r.x;
+        float fy = (float)r.y;
+        float mag = sqrtf(fx * fx + fy * fy);
+        const float dz = 5000.0f;
+        if (mag > dz) {
+            if (!g_ptr.on) {
+                g_ptr.on = 1;
+                g_ptr.x = g_hl.on ? (float)(g_hl.t.x + g_hl.t.w / 2) : 160.0f;
+                g_ptr.y = g_hl.on ? (float)(g_hl.t.y + g_hl.t.h / 2) : 120.0f;
+                static int logged;
+                if (logged < 50) {
+                    logged++;
+                    msr_receipt("ui: pointer on (right stick) at %d,%d", (int)g_ptr.x, (int)g_ptr.y);
+                }
+            }
+            float v = (mag - dz) / (32767.0f - dz);
+            if (v > 1) v = 1;
+            float speed = 0.5f + 6.5f * v * v;   // pixels of the bottom screen per frame
+            g_ptr.x += fx / mag * speed;
+            g_ptr.y -= fy / mag * speed;   // stick up is +y, screen y grows downward
+            if (g_ptr.x < 0) g_ptr.x = 0;
+            if (g_ptr.x > 319) g_ptr.x = 319;
+            if (g_ptr.y < 0) g_ptr.y = 0;
+            if (g_ptr.y > 239) g_ptr.y = 239;
+        }
+        if (dir && g_ptr.on && !g_finger) {   // the D-pad or left stick: back to the highlight
+            g_ptr.on = 0;
+            if (n) {   // on the button nearest the pointer, so the move starts from there
+                int best = 0, bd = 1 << 30;
+                for (int k = 0; k < n; k++) {
+                    int dx = t[k].x + t[k].w / 2 - (int)g_ptr.x, dy = t[k].y + t[k].h / 2 - (int)g_ptr.y, d = dx * dx + dy * dy;
+                    if (d < bd) { bd = d; best = k; }
+                }
+                g_hl.t = t[best];
+                g_hl.on = 1;
+            }
+            dir = 0;
+        }
+        g_ptr.hover_on = 0;
+        if (g_ptr.on) {   // the smallest button under the pointer
+            int ba = 1 << 30;
+            for (int k = 0; k < n; k++) {
+                int px = (int)g_ptr.x, py = (int)g_ptr.y;
+                if (px >= t[k].x && px < t[k].x + t[k].w && py >= t[k].y && py < t[k].y + t[k].h && t[k].w * t[k].h < ba) {
+                    ba = t[k].w * t[k].h;
+                    g_ptr.hover = t[k];
+                    g_ptr.hover_on = 1;
+                }
+            }
+        }
+    }
+    if (g_ptr.on) dir = 0;   // the left stick or D-pad held during a drag does not move the highlight
     if (dir && g_hl.on) {
         int cx = g_hl.t.x + g_hl.t.w / 2, cy = g_hl.t.y + g_hl.t.h / 2, best = -1, bs = 1 << 30;
         for (int k = 0; k < n; k++) {
@@ -800,8 +898,23 @@ static u32 page_input(u64 held) {
             else msr_receipt("ui: highlight %s: no button that way (on %s %s at %d,%d, %d buttons)", k_dir[dir], g_hl.t.layout, g_hl.t.pane, g_hl.t.x, g_hl.t.y, n);
         }
     }
-    if ((down & HidNpadButton_A) && g_hl.on && !g_finger) {
+    const u64 ptr_btns = HidNpadButton_ZL | HidNpadButton_ZR;
+    if ((down & ptr_btns) && g_ptr.on && !g_finger) {   // 0.5.1h: at the pointer, ZL or ZR
         g_finger = 1;
+        g_finger_ptr = 1;
+        g_finger_frames = 0;
+        g_finger_x = g_ptr.x;
+        g_finger_y = g_ptr.y;
+        static int logged;
+        if (logged < 100) {
+            logged++;
+            msr_receipt("ui: finger down (%s) at the pointer %d,%d, on %s %s", (down & HidNpadButton_ZL) ? "ZL" : "ZR", (int)g_ptr.x, (int)g_ptr.y,
+                        g_ptr.hover_on ? g_ptr.hover.layout : "no button", g_ptr.hover_on ? g_ptr.hover.pane : "");
+        }
+    }
+    if ((down & HidNpadButton_A) && g_hl.on && !g_ptr.on && !g_finger) {
+        g_finger = 1;
+        g_finger_ptr = 0;
         g_finger_frames = 0;
         g_finger_x = (float)(g_hl.t.x + g_hl.t.w / 2);
         g_finger_y = (float)(g_hl.t.y + g_hl.t.h / 2);
@@ -811,9 +924,10 @@ static u32 page_input(u64 held) {
             msr_receipt("ui: finger down (A) on %s %s at %d,%d", g_hl.t.layout, g_hl.t.pane, g_hl.t.x + g_hl.t.w / 2, g_hl.t.y + g_hl.t.h / 2);
         }
     }
-    g_finger_held = (held & HidNpadButton_A) != 0;
+    g_finger_held = g_finger_ptr ? (held & ptr_btns) != 0 : (held & HidNpadButton_A) != 0;
     // the stick, D-pad and A stay with the page (B and the rest go to the game)
-    return 0xF0u | (g_hl.on ? 1u : 0u);
+    // 0.5.1h: A stays with the page for the highlight only; with the pointer in use it is the game's
+    return 0xF0u | (((g_hl.on && !g_ptr.on) || (g_finger && !g_finger_ptr)) ? 1u : 0u);
 }
 // The A tap: a finger on the highlighted button's centre for a few frames (after the real touch).
 // 0.5.1c: the finger follows the highlight 12 pixels a frame (a drag the game can follow).
@@ -829,8 +943,8 @@ static void page_touch(void) {
         return;
     }
     g_finger_frames++;
-    float tx = (float)(g_hl.t.x + g_hl.t.w / 2);
-    float ty = (float)(g_hl.t.y + g_hl.t.h / 2);
+    float tx = g_finger_ptr ? g_ptr.x : (float)(g_hl.t.x + g_hl.t.w / 2);
+    float ty = g_finger_ptr ? g_ptr.y : (float)(g_hl.t.y + g_hl.t.h / 2);
     float dx = tx - g_finger_x;
     float dy = ty - g_finger_y;
     if (dx > 12) dx = 12;
