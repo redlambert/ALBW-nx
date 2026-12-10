@@ -524,6 +524,10 @@ static int game_items_open(void) {
         if (!pane_ok(root) || !(rd8(root + 0x44) & 1) || !rd8(root + 0x46)) continue;
         u32 win = find_named(root, "N_Window_00", 0);
         if (!win || !(rd8(win + 0x44) & 1) || !rd8(win + 0x45) || !rd8(win + 0x46)) continue;
+        // 0.5.1g: and flag 0x10 clear. run008: at the start of play, before the game has ever
+        // calculated the layout, N_Window_00 is flags 13 with alpha FF FF (closed: 13 alpha 00 00;
+        // open, and while an item is got: 03 alpha FF FF)
+        if (rd8(win + 0x44) & 0x10) continue;
         g_items_slot = k;
         return 1;
     }
@@ -543,6 +547,7 @@ static int tree_drawn(u32 pane, int depth) {
     }
     return 0;
 }
+static u32 g_tmg_flags;   // 0.5.1g: TaskMainGame's pause flags this frame (0: running)
 static void want_dump(void);
 static void build_targets(void) {
     int items = game_items_open();
@@ -551,7 +556,11 @@ static void build_targets(void) {
     char skipped[200]; skipped[0] = 0;
     int any_calc = 0;
     int any_used = 0;
-    if (items) {
+    if (items && !g_tmg_flags) {
+        // 0.5.1g: the Items panel is up while TaskMainGame runs: an item being got (the item
+        // drops into the grid). Nothing on it is a button then, so A goes to the game (run008)
+        any_calc = 1;
+    } else if (items) {
         // 0.5.1e: with the game's Items screen up it covers the whole bottom screen: its own
         // buttons only, whether the game calculated it lately or not
         u32 lay = rd(g_lay[g_items_slot].holder);
@@ -697,6 +706,57 @@ static void dump_pane(u32 pane, int depth) {
         link = rd(link);
     }
 }
+static Thread g_dw;
+static Mutex g_dw_m;
+static CondVar g_dw_c;
+static int g_dw_started;
+static char* g_dw_buf;
+static size_t g_dw_n;
+static int g_dw_panes;
+static char g_dw_path[200];
+static void dump_writer(void* arg) {
+    (void)arg;
+    for (;;) {
+        mutexLock(&g_dw_m);
+        while (!g_dw_buf) condvarWait(&g_dw_c, &g_dw_m);
+        char* b = g_dw_buf;
+        size_t n = g_dw_n;
+        int panes = g_dw_panes;
+        char path[200];
+        snprintf(path, sizeof path, "%s", g_dw_path);
+        mutexUnlock(&g_dw_m);
+        FILE* f = fopen(path, "wb");
+        if (f) {
+            fwrite(b, 1, n, f);
+            fclose(f);
+            msr_receipt("ui: layouts written to %s (%d panes)", path, panes);
+        } else msr_receipt("ui: could not write %s", path);
+        free(b);
+        mutexLock(&g_dw_m);
+        g_dw_buf = 0;
+        mutexUnlock(&g_dw_m);
+    }
+}
+static int dump_hand_off(char* buf, size_t n, const char* path, int panes) {
+    if (!g_dw_started) {
+        mutexInit(&g_dw_m);
+        condvarInit(&g_dw_c);
+        if (R_FAILED(threadCreate(&g_dw, dump_writer, NULL, NULL, 0x8000, 0x3B, -2)) || R_FAILED(threadStart(&g_dw))) return 0;
+        g_dw_started = 1;
+    }
+    mutexLock(&g_dw_m);
+    if (g_dw_buf) {
+        mutexUnlock(&g_dw_m);
+        return 0;
+    }
+    g_dw_buf = buf;
+    g_dw_n = n;
+    g_dw_panes = panes;
+    snprintf(g_dw_path, sizeof g_dw_path, "%s", path);
+    condvarWakeOne(&g_dw_c);
+    mutexUnlock(&g_dw_m);
+    return 1;
+}
 static void write_dump(void) {
     g_dcap = 3u << 20;
     g_db = (char*)malloc(g_dcap);
@@ -719,13 +779,12 @@ static void write_dump(void) {
              when, in_use(k), g_lay[k].used);
         if (current) dump_pane(rd(lay + 0x10), 1);
     }
-    FILE* f = fopen(g_dump_path, "wb");
-    if (f) {
-        fwrite(g_db, 1, g_dn, f);
-        fclose(f);
-        msr_receipt("ui: bottom screen layouts written to %s (%d panes)", g_dump_path, g_dump_lines);
-    } else msr_receipt("ui: could not write %s", g_dump_path);
-    free(g_db);
+    // 0.5.1g: written by a thread of its own, not the game's (run008: 44 to 70 ms hitches when
+    // these were written at the start of play)
+    if (!dump_hand_off(g_db, g_dn, g_dump_path, g_dump_lines)) {
+        msr_receipt("ui: %s not written: the last one is still being written", g_dump_path);
+        free(g_db);
+    }
     g_db = 0;
 }
 
@@ -737,7 +796,8 @@ static char g_want[96];
 static volatile int g_want_set;
 static volatile int g_port_opened;
 static volatile int g_by_port;   // 0.5.1f: the page that just went up was the port's
-static u32 g_port_wrote = 0xFFFFFFFFu;   // the flags value the port wrote this frame (seen next frame)
+static u32 g_port_wrote = 0xFFFFFFFFu;
+static int g_handed;   // 0.5.1g: the port left its pause to the game (see the watchdog in the tick)   // the flags value the port wrote this frame (seen next frame)
 static void want_page(const char* why) {
     if (g_want_set) return;
     snprintf(g_want, sizeof g_want, "%s", why);
@@ -780,7 +840,9 @@ static void watch_bottom_wants(int items) {
             snprintf(ev, sizeof ev, "%s %s drawing", nm, shown ? "started" : "stopped");
             want_event_dump(ev);
         }
-        if (shown && !g_page) {
+        // 0.5.1g: only while the game itself has TaskMainGame paused, so the page never comes up
+        // over live play
+        if (shown && !g_page && g_tmg_flags && !g_paused_by_us) {
             char why[96];
             snprintf(why, sizeof why, "the game's bottom screen tutorial (%s)", nm);
             want_page(why);
@@ -837,8 +899,25 @@ void albw_ui_tick(void) {
         last_f = f;
         g_port_wrote = 0xFFFFFFFFu;
     }
+    g_tmg_flags = t ? rd32(node + 0x44) : 0;
     int items_now = t && game_items_open();
     if (t) watch_bottom_wants(items_now);
+    {   // 0.5.1g: a pause left to the game (the page went down with its Items screen up) that the
+        // game does not clear: once its Items screen has been gone for a second with the page down
+        // and TaskMainGame still paused, the port clears it, so play can never stay stopped
+        static int gone;
+        if (g_handed && !g_page && !items_now && t && g_tmg_flags) {
+            if (++gone == 60) {
+                wr32(node + 0x44, 0);
+                g_port_wrote = 0;
+                g_handed = 0;
+                msr_receipt("ui: the game's Items screen closed but TaskMainGame stayed paused (flags %u): the port resumed it", g_tmg_flags);
+            }
+        } else {
+            gone = 0;
+            if (!g_tmg_flags || g_page) g_handed = 0;
+        }
+    }
     // 0.5.1f: the port pauses TaskMainGame only for a page the player opened while the game's own
     // Items screen is not up: a page the port opened, or one opened while the game runs its own
     // bottom screen (an item being got), leaves the game running (run008)
@@ -869,6 +948,7 @@ void albw_ui_tick(void) {
         // which clears it when its screen closes.
         u32 f = t ? rd32(node + 0x44) : 0;
         if (items_now) {
+            g_handed = 1;
             msr_receipt("ui: the page went down with the game's Items screen up: TaskMainGame left paused for the game (flags %u)", f);
             want_event_dump("the page went down with the game's Items screen up");
         } else {

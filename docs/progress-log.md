@@ -2,6 +2,22 @@
 
 Newest first.
 
+## 2026-12-09: 0.5.1g, side effects of the page changes checked
+
+- Review of 0.5.1c to 0.5.1f against run008's pane dumps, for glitches in normal play:
+  - At the start of play the Items window is flags 13 with alpha FF (closed is 13 alpha 00, open
+    and an item being got are 03 alpha FF). 0.5.1f read flags 13 + FF as open: until the first
+    Items visit a page opened by hand would not pause the game and would offer the hidden Items
+    slots over the map. Now flag 0x10 must be clear
+  - While an item is got the Items panel is up with TaskMainGame running: no buttons are offered
+    then, so A reaches the game (the "got" message)
+  - The tutorial trigger (Gm_Explain...B) opens the page only while the game itself has
+    TaskMainGame paused, never over live play
+  - A pause left to the game is cleared by the port if the game's Items screen has been gone for
+    a second with the page down and TaskMainGame still paused, so play cannot stay stopped
+  - Layout dumps are written by a thread of their own (run008: 44 to 70 ms hitches at the start
+    of play from writing them on the game thread)
+
 ## 2026-12-09: 0.5.1f, the softlock on getting the lamp
 
 - run008 (0.5.1e) and Alec's video: on getting the lamp (Gm_GetWindowSilverT at 42 s) the port
