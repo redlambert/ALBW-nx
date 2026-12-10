@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.5.1h"
+#define MSR_VERSION "0.5.1i"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -300,7 +300,7 @@ void dkr_frame_end(void);
 static int g_gpu_render;
 static int g_debug;   // sdmc:/switch/albw-nx/debug exists: a test run
 static int g_shot_request, g_shots_left = 6;   // pictures of both screens when the pause view first comes up
-static unsigned g_hires_shown, g_native_shown;
+static unsigned g_hires_shown, g_native_shown, g_hires_held;
 // A picture of the whole Switch output (scaler, HUD and all) as tNNN_screen.png: with each automatic
 // pair of pictures, and on both sticks pressed in together.
 static int g_out_shot;
@@ -463,7 +463,21 @@ static void present(void) {
     u32 hw = 0, hh = 0;
     if (tr.w && g_gpu_render) {
         int dkr_hires_top(u32 addr, DkImage** img, u32* w, u32* h);
-        if (dkr_hires_top(msr_fb[0].left, &hi, &hw, &hh)) g_hires_shown++; else g_native_shown++;
+        // 0.5.1i: the large picture only after 30 screens in a row had one; a run of misses (run009:
+        // about every other screen) shows native size until it is steady again, so the 3D scene does
+        // not jump between sharp and soft every few frames
+        static int streak;
+        if (dkr_hires_top(msr_fb[0].left, &hi, &hw, &hh)) {
+            if (streak < 30) {
+                streak++;
+                hi = 0;
+                g_hires_held++;
+                g_native_shown++;
+            } else g_hires_shown++;
+        } else {
+            streak = 0;
+            g_native_shown++;
+        }
     }
     if (tr.w && hi) {
         DkImageView hv;
@@ -1265,6 +1279,18 @@ int main(int argc, char** argv) {
                             g_set.sync == 0 ? "Safe" : g_set.sync == 1 ? "Fewer waits" : "Lean");
                 unsigned dkr_ez_stats(void);
                 msr_receipt("  early depth: %u draws", dkr_ez_stats());
+                {   // 0.5.1i: draws the renderer left out, by reason (they were only in the replays)
+                    extern volatile unsigned msr_draw_skip[10];
+                    static unsigned s0[10];
+                    unsigned d[10];
+                    for (int k = 0; k < 10; k++) {
+                        unsigned v = msr_draw_skip[k];
+                        d[k] = v - s0[k];
+                        s0[k] = v;
+                    }
+                    msr_receipt("  draws left out: %u geometry shader, %u no vertices, %u no render target address or size, %u no render target, %u no index data, %u over 65536 vertices, %u fragment shader still compiling, %u feeding no shown screen",
+                                d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[8]);
+                }
                 void dkr_vram_stats(unsigned* out);
                 unsigned vo[32] = {0};   // K_COUNT entries (dk_pica.c), room to spare
                 dkr_vram_stats(vo);
@@ -1346,8 +1372,12 @@ int main(int argc, char** argv) {
                     i0 = i1; g0 = g1; b0 = b1;
                 }
                 unsigned dkr_hires_count(void), dkr_shadow_count(void);
-                    msr_receipt("  3D screen resolution: %u pictures made at the larger size, %u shown from them, %u at native size; %u textures read at the larger size",
-                                dkr_hires_count(), g_hires_shown, g_native_shown, dkr_shadow_count());
+                    unsigned hw[2];
+                    void dkr_hires_why(unsigned out[2]);
+                    dkr_hires_why(hw);
+                    msr_receipt("  3D screen resolution: %u pictures made at the larger size, %u shown from them, %u at native size (%u with no large picture made, %u with it dropped by a later write, %u held back until 30 in a row had one); %u textures read at the larger size",
+                                dkr_hires_count(), g_hires_shown, g_native_shown, hw[0], hw[1], g_hires_held, dkr_shadow_count());
+                    g_hires_held = 0;
                     g_hires_shown = g_native_shown = 0;
                 }
                 static unsigned last_skip, last_total, last_realign;

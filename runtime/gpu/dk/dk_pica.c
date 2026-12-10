@@ -1786,7 +1786,7 @@ static int dk_draw(int indexed) {
         if (g_xlate_mode) {
             if (xe && g_xlate_mode == 2 && (xe->sh[0] != e->sh[0] || xe->sh[1] != e->sh[1] || xe->ez != e->ez || xe->state_hash != e->state_hash)) {
                 g_x_bad++;
-                if (g_x_logged < 20) { g_x_logged++; msr_receipt("draw state check: a kept structure translation differs (%s)", xe->state_hash != e->state_hash ? "render state" : "shaders"); }
+                if (g_x_logged < 200) { g_x_logged++; msr_receipt("draw state check: a kept structure translation differs (%s)", xe->state_hash != e->state_hash ? "render state" : "shaders"); }
             }
             if (!e->standin && xk.fv == g_force_version) xc_put(&xk, skey, e);
             g_xc_builds++;
@@ -1814,7 +1814,7 @@ static int dk_draw(int indexed) {
                            state_hash != g_x.state_hash ? "render state" : 0;
         if (what) {
             g_x_bad++;
-            if (g_x_logged < 20) { g_x_logged++; msr_receipt("draw state check: %s differs from the kept translation", what); }
+            if (g_x_logged < 200) { g_x_logged++; msr_receipt("draw state check: %s differs from the kept translation", what); }
         }
     }
     if (fast && g_reuse_test) g_reuse_draws[g_reuse_test]++;   // kept-state draws the test changed
@@ -1935,6 +1935,14 @@ static DkMemBlock g_hires_mem;
 static DkImage g_hires_img[HIRES_N];
 static int g_hires_scale;                       // the size the images were set up for
 static volatile u32 g_hires_addr[HIRES_N];
+static u32 g_hires_bytes[HIRES_N];   // 0.5.1i: the framebuffer bytes the transfer wrote (its own format)
+// 0.5.1i: why a top screen is shown at native size (run009: 151 of 294 per 5 s, the picture going
+// sharp and soft every few frames, seen as flicker all over the 3D scene)
+enum { HW_NONE, HW_DROPPED, HW_N };
+static u32 g_hires_drop_addr[8];
+static int g_hires_drop_pos;
+static unsigned g_hires_why[HW_N];
+static unsigned g_hires_drop_logged;
 static u32 g_hires_next;
 static unsigned g_hires_made;
 static void hires_setup(void) {
@@ -1980,18 +1988,31 @@ static void hires_capture(const u32* d, u32 outb) {
     q[12] = src->sw; q[13] = src->sh;
     kernel(K_HIRES, q, src->sw * src->sh, &src->img, &g_hires_img[slot]);
     if (g_dump_req) dump_all(src, slot);
-    (void)outb;
     g_hires_addr[slot] = d[1];
+    g_hires_bytes[slot] = outb;
     g_hires_made++;
 }
 // Anything else written into a framebuffer (exactly its bytes: test 18 compared 4 KB page versions,
 // and the framebuffer shares a page with the render target after it, cleared every frame, so the
 // large picture was shown for only 1 picture in 5) drops its large picture. Called by vram_touch
 // before hires_capture records the transfer's own write.
+// 0.5.1i: by the bytes the transfer really wrote (its output format: 2, 3 or 4 a pixel), not 3 a
+// pixel always: with a 2-byte framebuffer the next one (the right eye) can start inside the 3-byte
+// span, and its transfer dropped the left eye's large picture
 static void hires_written(u32 a, u32 n) {
     for (int k = 0; k < HIRES_N; k++) {
         u32 f = g_hires_addr[k];
-        if (f && a < f + 240 * 400 * 3 && f < a + n) g_hires_addr[k] = 0;
+        u32 fb = g_hires_bytes[k] ? g_hires_bytes[k] : 240 * 400 * 3;
+        if (f && a < f + fb && f < a + n) {
+            g_hires_addr[k] = 0;
+            g_hires_drop_addr[g_hires_drop_pos] = f;
+            g_hires_drop_pos = (g_hires_drop_pos + 1) & 7;
+            if (g_hires_drop_logged < 30) {
+                g_hires_drop_logged++;
+                msr_receipt("gpu: large top screen picture of %08X dropped: %u bytes written at %+d from it (the picture's %u bytes)",
+                            (unsigned)f, (unsigned)n, (int)(a - f), (unsigned)fb);
+            }
+        }
     }
 }
 // Pictures of the renderer's own images, for finding what goes wrong at a larger size: both sticks
@@ -2051,7 +2072,17 @@ int dkr_hires_top(u32 addr, DkImage** img, u32* w, u32* h) {
             *h = 240 * g_hires_scale / 2;
             return 1;
         }
+    int why = HW_NONE;
+    for (int k = 0; k < 8; k++)
+        if (g_hires_drop_addr[k] == addr) why = HW_DROPPED;
+    g_hires_why[why]++;
     return 0;
+}
+// 0.5.1i: why native pictures were shown, for the receipt (per report)
+void dkr_hires_why(unsigned out[2]) {
+    out[0] = g_hires_why[HW_NONE];
+    out[1] = g_hires_why[HW_DROPPED];
+    for (int k = 0; k < HW_N; k++) g_hires_why[k] = 0;
 }
 unsigned dkr_hires_count(void) { unsigned n = g_hires_made; g_hires_made = 0; return n; }
 

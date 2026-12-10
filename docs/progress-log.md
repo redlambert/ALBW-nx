@@ -2,6 +2,33 @@
 
 Newest first.
 
+## 2026-12-10: 0.5.1i, the flicker back (run009)
+
+- run009 (0.5.1h, 3D at 1.5x, outside overclock on, first time past the lamp into the Sanctuary
+  cutscenes): Alec saw flicker everywhere in cutscenes, more text flicker, the lamp light flickering
+  on water. Four capture videos, every frame compared:
+  - The whole 3D picture changes sharpness every few frames (edge differences over the whole
+    screen; sharpness per frame alternates in a steady pattern). The receipt: per 5 s about 143
+    screens shown from the 1.5x picture and 151 at native size. The scene is jumping between the
+    large picture and the native one. Same split in run008, so not new in 0.5.1h; it shows most in
+    the dark, high-contrast cutscene and lamp scenes
+  - Runs of letters missing for one frame in text boxes ("in thi   ner", "nothin  less   ..."):
+    open problem 1, back
+  - 396 fragment shaders compiled on the Switch (new areas), up to 1557 draws per 5 s on a close
+    match while they compiled
+- 0.5.1i:
+  - A large picture is dropped by later writes into exactly the bytes its transfer wrote (2, 3 or
+    4 a pixel by the transfer's output format), not 3 a pixel always (theory: a 2-byte left-eye
+    framebuffer's 3-byte span covered the start of the right eye's, whose transfer then dropped it)
+  - Workaround: the large picture is shown only after 30 screens in a row had one, so a run of
+    misses shows native size steadily instead of switching every few frames
+  - Receipt: why each native screen was native (none made, dropped by a write, held back), the
+    first 30 drops with the writer's offset and size
+  - Draw state defaults to Check (new xlate2 key): every draw from its full state, as Full (Alec's
+    tests: Full ends the text flicker), plus the kept-translation comparison logged (200 lines)
+  - Receipt: draws left out by reason every 5 s (they were only in the replays), among them draws
+    sitting out while their fragment shader compiles
+
 ## 2026-12-09: 0.5.1h, a right stick pointer on the bottom screen page
 
 - Other ports (Kid Icarus: Uprising recomps, DraStic, Tanuki3DS, BizHawk) reach touch screens from a

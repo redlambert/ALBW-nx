@@ -15,7 +15,10 @@ through to the end, so expect problems further in. Reports are very welcome (see
   side by side.
 - **The bottom screen** (map, items, gear) opens as a page with a tap of **Minus**. The action
   pauses while it is open and the map and menus stay usable. Move between its buttons with the
-  stick or D-pad, press **A**, go back with **B**. Touch works too, in handheld.
+  stick or D-pad, press **A**, go back with **B**. Or move a free pointer with the **right stick**
+  and press **ZL** or **ZR** to touch there (hold it and move the pointer to drag); A stays the
+  game's A while the pointer is showing. Touch works too, in
+  handheld.
 - **Name entry** uses the Switch keyboard.
 - **Optional minimap** in a corner during play (port menu).
 - Runs at 60 fps in most places at stock clocks.
@@ -55,6 +58,7 @@ through to the end, so expect problems further in. Reports are very welcome (see
 | Minus (tap) | the bottom screen page |
 | Minus (hold half a second) | the port menu |
 | Left stick | circle pad |
+| Right stick (bottom screen page) | a pointer; ZL or ZR touches where it is |
 | Both sticks clicked | saves a picture of the screen to the log folder |
 
 The port menu sets the screen layout, minimap, pause, clocks, renderer options, the frame counter

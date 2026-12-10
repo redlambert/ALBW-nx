@@ -128,7 +128,7 @@ static void save(void) {
     // written in place: the SD card cannot rename over an existing file (learned on MPH-nx)
     FILE* f = fopen(g_path, "w");
     if (!f) return;
-    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw3=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate=%d\nminimap=%d\npausemode=%d\nbuffers=%d\nlayout15=1\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate, g_set.minimap, g_set.pause_mode, g_set.buffers);
+    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw3=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate2=%d\nminimap=%d\npausemode=%d\nbuffers=%d\nlayout15=1\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate, g_set.minimap, g_set.pause_mode, g_set.buffers);
     for (int k = 0; k < NBIND; k++) fprintf(f, "bind%d=%llu\n", k, (unsigned long long)g_set.bind[k]);
     fclose(f);
 }
@@ -146,6 +146,10 @@ void port_menu_init(const char* settings_path) {
     g_set.screens_vram = 1;  // copies through VRAM) are the defaults for a fresh install
     g_set.copies = 1;
     g_set.pause_mode = 2;
+    // 0.5.1i: Draw state Check by default (the xlate2 key, so a saved Translated does not carry
+    // over). Check draws every draw from its full state, as Full does (Alec's tests: Full ends the
+    // text flicker), and also compares the kept translation, logging what it would have got wrong
+    g_set.xlate = 2;
     memcpy(g_set.bind, k_bind_default, sizeof g_set.bind);
     FILE* f = fopen(g_path, "r");
     int found = 0, layout15 = 0;
@@ -161,7 +165,7 @@ void port_menu_init(const char* settings_path) {
             else if (sscanf(line, "sync=%d", &v) == 1 && v >= 0 && v < 3) g_set.sync = v;
             else if (sscanf(line, "copies=%d", &v) == 1) g_set.copies = v != 0;
             else if (sscanf(line, "screens=%d", &v) == 1) g_set.screens_vram = v != 0;
-            else if (sscanf(line, "xlate=%d", &v) == 1) g_set.xlate = v >= 0 && v <= 2 ? v : 0;
+            else if (sscanf(line, "xlate2=%d", &v) == 1) g_set.xlate = v >= 0 && v <= 2 ? v : 2;
             else if (sscanf(line, "scale=%d", &v) == 1 && v >= 0 && v < 3) g_set.scale = v;
             else if (sscanf(line, "fps60=%d", &v) == 1) g_set.fps60 = v != 0;
             else if (sscanf(line, "gxthread=%d", &v) == 1) g_set.gxthread = v != 0;
