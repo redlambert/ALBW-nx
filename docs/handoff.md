@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-12 (0.5.1j).
+on 2026-12-12 (0.5.1k).
 
 ## What this is
 
@@ -135,7 +135,8 @@ on 2026-12-12 (0.5.1j).
    - 3 "Look up state again": gone means the kept structure (target, translation, state binds)
    The receipt's "reuse test" line confirms each choice was active. Find the exact cause in that
    part, fix it, then remove the row
-2. Shared texture bindings flicker far worse than Per draw. Upstream parked it too ("test10b").
+2. (0.5.1k: Shared is now the default; run011 showed no flicker with Draw state Check, text boxes
+   not yet checked.) Shared texture bindings flickered far worse than Per draw in run004. Upstream parked it too ("test10b").
    One theory, not tested: the GPU's descriptor cache holds lines covering slots written later
    (0.5.1 removed upstream's per-write `DkInvalidateFlags_Descriptors`). Shared matters for speed:
    in MSR-nx it gave +10 to 13 fps, and run003 shows the GPU is the limit in busy scenes
@@ -153,19 +154,21 @@ on 2026-12-12 (0.5.1j).
 0.5.1e to 0.5.1i: see the progress log (the bottom screen page, the pointer, the lamp softlock, the
 large-picture switching, Draw state Check by default). run010 on 0.5.1i: flicker about 99% gone.
 
-0.5.1j (to be uploaded): GPU measuring tools on the GPU test row (Capture 1 s, Trace 2 s, A/B
-bindings) and a receipt line per render target. See the progress log for run010's slow spots.
+0.5.1j (uploaded, run011): GPU measuring tools on the GPU test row (Trace 2 s, A/B bindings) and a
+receipt line per render target. Its Capture 1 s crashed the game (see the progress log).
+
+0.5.1k (to be uploaded): Texture bindings Shared by default (run011: 59.9 against 39 at stock GPU
+clock at a slow spot), Capture off the GPU test row.
 
 ## Next step
 
-The slow spots (open problem 3): run010 showed about 60 us of GPU time per draw and about 3 times
-the usual draw count where it dips. Alec's 0.5.1j session at a slow spot (standing still, Frame
-counter on): A/B bindings for about a minute, Trace 2 s, Capture 1 s, then Screen buffers 3, then
-Texture bindings Shared for a few minutes of normal play watching for flicker. Read: the ab lines
-(Shared against Per draw), both trace summaries (what waits, and on what), the capture's split by
-kind and its pixel counts, the target lines. Then fix what they show: most likely the per-draw
-descriptor binds (make Shared clean, starting with its full barrier on every render target change),
-then the VRAM copies (about 2.5 ms a picture everywhere).
+Alec's 0.5.1k session at stock clocks: normal play through the spots that dipped, and several
+NPC conversations (text boxes) with Shared on, watching for any flicker. Read: the speed lines and
+"per draw" lines (texture bindings shared), hitches, and anything he saw. If text flickers with
+Shared, open problem 2 is back: start from the theory there (descriptor cache lines over slots
+written later) and the shared set's barriers. If it holds, next is speed at stock clocks in the
+remaining spots and Screen buffers 3. Never offer the Capture again without first finding which of
+its GPU steps broke the queue.
 
 ## Touch menus: what other ports do (researched Dec 2026)
 

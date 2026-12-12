@@ -14,9 +14,20 @@ void dkr_set_draw_opts(int shared_desc, int state_cache);   // gpu/dk/dk_pica.c
 void fp_set_enabled(int on);   // gpu/frame_plan.c
 void dkr_set_gpu_test(int m);   // gpu/dk/dk_pica.c
 int g_gpu_test_mode;   // switch-test10: 0 off, 1 skip draws, 2 flat pixels (this session only, not saved)
-                       // 0.5.1j: 3 capture 1 s, 4 trace 2 s, 5 A/B bindings (started when the menu closes)
-#define GPU_TEST_N 6
-static const char* const k_gpu_test_names[GPU_TEST_N] = {"Off", "Skip draws", "Flat pixels", "Capture 1 s", "Trace 2 s", "A/B bindings"};
+                       // 0.5.1j: 4 trace 2 s, 5 A/B bindings (started when the menu closes). 0.5.1k: 3
+                       // (capture 1 s) is off the row: in run011 its GPU steps put the GPU queue in an error
+                       // state and deko3d stopped the game (2359-0001); the trace and A/B ran fine
+#define GPU_TEST_N 5
+static const int k_gpu_test_modes[GPU_TEST_N] = {0, 1, 2, 4, 5};   // the row's choices, as dkr_set_gpu_test numbers them
+static const char* gpu_test_name(int m) {
+    switch (m) {
+    case 1: return "Skip draws";
+    case 2: return "Flat pixels";
+    case 4: return "Trace 2 s";
+    case 5: return "A/B bindings";
+    }
+    return "Off";
+}
 void dkr_gpu_test_menu(int open);   // gpu/dk/dk_pica.c
 int dkr_ab_mode(void);              // gpu/dk/dk_pica.c
 void dkr_set_img_path(int on);    // gpu/dk/dk_pica.c
@@ -133,7 +144,7 @@ static void save(void) {
     // written in place: the SD card cannot rename over an existing file (learned on MPH-nx)
     FILE* f = fopen(g_path, "w");
     if (!f) return;
-    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw3=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate2=%d\nminimap=%d\npausemode=%d\nbuffers=%d\nlayout15=1\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate, g_set.minimap, g_set.pause_mode, g_set.buffers);
+    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw4=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate2=%d\nminimap=%d\npausemode=%d\nbuffers=%d\nlayout15=1\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate, g_set.minimap, g_set.pause_mode, g_set.buffers);
     for (int k = 0; k < NBIND; k++) fprintf(f, "bind%d=%llu\n", k, (unsigned long long)g_set.bind[k]);
     fclose(f);
 }
@@ -145,8 +156,9 @@ void port_menu_init(const char* settings_path) {
     g_set.clock = CLOCK_STOCK;
     g_set.sync = 1;   // Fewer waits: played on since test 13 without problems
     g_set.pacing = 1;  // switch-test5: on by default, the menu turns it off for comparison
-    g_set.desc_per_draw = 1;   // 0.5.1b: Per draw again (run004: Shared made the text flicker far worse); the
-                               // descperdraw3 key, so 0.5.1's saved Shared does not carry over
+    g_set.desc_per_draw = 0;   // 0.5.1k: Shared by default (run011, stock GPU 307 MHz at a slow spot: Shared
+                               // 59.5 to 59.9 a second, Per draw 38 to 39; no flicker seen with Draw state
+                               // Check). The descperdraw4 key, so a saved Per draw does not carry over
     g_set.state_every = 0;   // 0.5.0: the settings played through test 22 (state on change, screens and
     g_set.screens_vram = 1;  // copies through VRAM) are the defaults for a fresh install
     g_set.copies = 1;
@@ -175,7 +187,7 @@ void port_menu_init(const char* settings_path) {
             else if (sscanf(line, "fps60=%d", &v) == 1) g_set.fps60 = v != 0;
             else if (sscanf(line, "gxthread=%d", &v) == 1) g_set.gxthread = v != 0;
             else if (sscanf(line, "pacing=%d", &v) == 1) g_set.pacing = v != 0;
-            else if (sscanf(line, "descperdraw3=%d", &v) == 1) g_set.desc_per_draw = v != 0;
+            else if (sscanf(line, "descperdraw4=%d", &v) == 1) g_set.desc_per_draw = v != 0;
             else if (sscanf(line, "buffers=%d", &v) == 1) g_set.buffers = v != 0;
             else if (sscanf(line, "stateevery=%d", &v) == 1) g_set.state_every = v != 0;
             else if (sscanf(line, "noskip=%d", &v) == 1) g_set.noskip = v != 0;
@@ -263,7 +275,7 @@ static void draw(void) {
             label = "Reuse test"; snprintf(v, sizeof v, "< %s >", k_reuse[g_reuse & 3]);
         }
         else if (r == ROW_DESC) { label = "Texture bindings"; snprintf(v, sizeof v, "< %s >", g_set.desc_per_draw ? "Per draw" : "Shared"); }
-        else if (r == ROW_GPUTEST) { label = "GPU test"; snprintf(v, sizeof v, "< %s >", k_gpu_test_names[g_gpu_test_mode]); }
+        else if (r == ROW_GPUTEST) { label = "GPU test"; snprintf(v, sizeof v, "< %s >", gpu_test_name(g_gpu_test_mode)); }
         else if (r == ROW_SKIP) { label = "Skip unseen work"; snprintf(v, sizeof v, "< %s >", g_set.noskip ? "Off" : "On"); }
         else if (r == ROW_STATE) { label = "State uploads"; snprintf(v, sizeof v, "< %s >", g_set.state_every ? "Every draw" : "On change"); }
         else if (r == ROW_SCALE) { static const char* sn[3] = {"1x (native)", "1.5x", "2x"}; label = "3D screen resolution"; snprintf(v, sizeof v, "< %s >", sn[g_set.scale]); }
@@ -300,7 +312,7 @@ static void open_menu(int open) {
     msr_receipt("menu: %s", open ? "opened (game paused)" : "closed");
     if (!open) save();
     dkr_gpu_test_menu(open);   // 0.5.1j: a capture, trace or A/B starts as the menu closes
-    if (!open && (g_gpu_test_mode == 3 || g_gpu_test_mode == 4)) {   // those two run once: the row goes back to Off
+    if (!open && g_gpu_test_mode == 4) {   // the trace runs once: the row goes back to Off
         g_gpu_test_mode = 0;
         dkr_set_gpu_test(0);
     }
@@ -362,9 +374,12 @@ u32 port_menu_input(u64 held) {
             g_dirty = 1;
         }
         if (dx && g_row == ROW_GPUTEST) {
-            g_gpu_test_mode = (g_gpu_test_mode + GPU_TEST_N + dx) % GPU_TEST_N;
+            int at = 0;
+            for (int k = 0; k < GPU_TEST_N; k++)
+                if (k_gpu_test_modes[k] == g_gpu_test_mode) at = k;
+            g_gpu_test_mode = k_gpu_test_modes[(at + GPU_TEST_N + dx) % GPU_TEST_N];
             dkr_set_gpu_test(g_gpu_test_mode);
-            msr_receipt("menu: GPU test %s", k_gpu_test_names[g_gpu_test_mode]);
+            msr_receipt("menu: GPU test %s", gpu_test_name(g_gpu_test_mode));
             g_dirty = 1;
         }
         if ((dx || (down & HidNpadButton_A)) && g_row == ROW_SKIP) {

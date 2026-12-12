@@ -2,6 +2,30 @@
 
 Newest first.
 
+## 2026-12-12: 0.5.1k, Shared texture bindings by default (run011)
+
+- run011 (0.5.1j; the outside overclock left the GPU at stock 307 MHz for most of it, CPU 1581):
+  - A/B bindings at a slow spot, 5 turns each: Shared 59.5 to 59.9 pictures a second with no wait
+    for the GPU, Per draw 38.0 to 39.3 with 12.1 to 12.4 ms a picture waiting for it (+20.3 to
+    +21.9). Alec saw no flicker in any Shared turn (no text boxes opened)
+  - Trace, Per draw: GPU span 25.11 ms a picture, busy 22.95; 5884 waiting steps came right after a
+    descriptor set bind (1.95 ms a picture of gaps), the graphics thread waited 10.54 ms a picture.
+    Shared: span 16.38 ms, busy 11.81, idle gaps 4.35 (the GPU is no longer the limit), the graphics
+    thread waited 0.11 ms. Shared's waits follow full barriers: 34 a picture are draws after a light
+    table upload (0.31 ms a picture), the rest around the VRAM transfers and stores
+  - Capture 1 s crashed the game right after it started: Atmosphere report 2359-0001 (deko3d
+    DkResult_Fail), User Break in deko3d RaiseError from dk_queue.cpp:334 ("attempted to flush queue
+    in error state") under submitCommands, called from flush_body in dk_draw on the graphics thread
+    (gx_worker, gx_execute, pica_run_list, draw_inner, dk_draw_timed). The GPU had failed on the
+    capture's own steps (barriers, timestamps and pixel counters around every step, one empty step a
+    picture); which one is not in the report. The trace, with the same hooks and no barriers or
+    pixel counters, ran twice without trouble
+- 0.5.1k:
+  - Texture bindings default to Shared (new settings key descperdraw4, so a saved Per draw does not
+    carry over). The Per draw row stays for comparison
+  - Capture 1 s is off the GPU test row (its code stays, unreachable). Trace 2 s and A/B stay
+  - Not done, by the numbers: narrowing Shared's full barriers (about 0.3 ms a picture to gain)
+
 ## 2026-12-12: 0.5.1j, GPU measuring tools for the slow spots (run010)
 
 - run010 (0.5.1i, 1.5x, outside overclock on: CPU 1581, GPU 460): Alec reports the flicker about 99%
