@@ -106,6 +106,7 @@ typedef struct {
     u32 gen;                 // test12c: changes whenever the image is written (surf_written)
     int scaled;              // the resolution scaler's size: the image is sw x sh, not w x h
     u32 sw, sh;
+    u32 draws, lit_draws;    // 0.5.1j: this report period (dkr_target_report)
     DkImage img;
 } Surf;
 static u32 g_surf_gen;
@@ -282,12 +283,24 @@ static unsigned g_barriers_asked, g_barriers_done;
 //    pushed and bound only when different from the last draw's (in this command list).
 static volatile int g_gpu_test;   // switch-test10 port menu "GPU test": 0 off, 1 draws skipped (only their setup reaches the GPU), 2 flat pixel shader
 static const DkShader* g_flat_fsh;
-void dkr_set_gpu_test(int m) { g_gpu_test = m; g_x.valid = 0; }
-static volatile int g_desc_shared = 1, g_state_cache = 1;
-void dkr_set_draw_opts(int shared_desc, int state_cache) {
-    g_x.valid = 0;   // Option A: a kept translation does not outlive a setting change
-    g_desc_shared = shared_desc; g_state_cache = state_cache;
+// 0.5.1j: the GPU test row's choice. 1 and 2 act at once; 3 (Capture 1 s), 4 (Trace 2 s) and
+// 5 (A/B bindings) start when the port menu closes (dkr_gpu_test_menu), since the game is paused
+// while it is open.
+static volatile int g_gpu_test_pending;
+// 0.5.1j: what was recorded since the last captured or traced step, so a step that waited can be
+// matched to its cause: 1 a descriptor set bound (a draw's own set, the shared set, a kernel's set),
+// 2 a full barrier, 4 a render target bound
+static u8 g_cap_pre;
+#define CAP_PRE_SET 1
+#define CAP_PRE_BARRIER 2
+#define CAP_PRE_TARGET 4
+void dkr_set_gpu_test(int m) {
+    g_gpu_test = m == 1 || m == 2 ? m : 0;
+    g_gpu_test_pending = m;
+    g_x.valid = 0;
 }
+static volatile int g_desc_shared = 1, g_state_cache = 1;
+void dkr_set_draw_opts(int shared_desc, int state_cache);   // after the A/B code (0.5.1j)
 // 0.5.1, from Alec's MSR-nx fork (0.8.3 to 0.8.5): one large set bound once a command list. Image
 // slots are used once, in order (no search: the old pool looked through up to 4096 entries per
 // texture unit per draw), and come round again only after the GPU is done with them. They are in
@@ -358,6 +371,7 @@ static void gpu_barrier(void) {
     g_barriers_done++;
     u32 inv = DkInvalidateFlags_Image | DkInvalidateFlags_Shader | (g_sync_mode >= 2 ? 0 : DkInvalidateFlags_L2Cache);
     dkCmdBufBarrier(g_cmd, DkBarrier_Full, inv);
+    g_cap_pre |= CAP_PRE_BARRIER;
     g_clean = 1;
 }
 void dkr_set_sync_mode(int m) {
@@ -379,7 +393,9 @@ void dkr_barrier_stats(unsigned* asked, unsigned* done) {
 // is the GPU doing something else (the presenter's lists) or nothing. Read back when the GPU has
 // written the marks, reported every 5 seconds.
 // test12: VRAM work split by kind, and the barriers around each kernel as their own kind.
-enum { TS_NONE, TS_DRAW, TS_VRAM, TS_START, TS_V_STORE, TS_V_XFER, TS_V_COPY, TS_V_FILL, TS_V_TEX, TS_V_WAIT, TS_V_PIC, TS_V_HIRES, TS_KINDS };
+// 0.5.1j: draws by render target (TS_SURF0 + its slot), from MSR-nx 0.8.0
+enum { TS_NONE, TS_DRAW, TS_VRAM, TS_START, TS_V_STORE, TS_V_XFER, TS_V_COPY, TS_V_FILL, TS_V_TEX, TS_V_WAIT, TS_V_PIC, TS_V_HIRES,
+       TS_SURF0, TS_KINDS = TS_SURF0 + MAX_SURF };
 #define TS_RING 4096
 static DkMemBlock g_ts_mem;
 static u8 g_ts_kind[TS_RING];
@@ -415,11 +431,16 @@ static void ts_collect(void) {
 // elsewhere (the presenter's lists, idle), then zeroed.
 static unsigned g_vram_ms[9];   // the last dkr_gpu_times split: stores, transfers, copies, fills, textures, waits, other, pictures, large pictures
 void dkr_vram_times(unsigned out[9]) { memcpy(out, g_vram_ms, sizeof g_vram_ms); }
+static u64 g_surf_ns[MAX_SURF];   // 0.5.1j: the last period's draw time per target slot (dkr_target_report)
 void dkr_gpu_times(unsigned* draw_ms, unsigned* vram_ms, unsigned* other_ms) {
     ts_collect();
+    for (int k = 0; k < MAX_SURF; k++) {
+        g_surf_ns[k] = g_ts_ns[TS_SURF0 + k];
+        g_ts_ns[TS_DRAW] += g_ts_ns[TS_SURF0 + k];
+    }
     *draw_ms = (unsigned)(g_ts_ns[TS_DRAW] / 1000000);
     u64 v = 0;
-    for (int k = TS_VRAM; k < TS_KINDS; k++) if (k != TS_START) v += g_ts_ns[k];
+    for (int k = TS_VRAM; k < TS_SURF0; k++) if (k != TS_START) v += g_ts_ns[k];
     *vram_ms = (unsigned)(v / 1000000);
     for (int k = 0; k < 7; k++) g_vram_ms[k] = (unsigned)(g_ts_ns[k == 6 ? TS_VRAM : TS_V_STORE + k] / 1000000);
     g_vram_ms[7] = (unsigned)(g_ts_ns[TS_V_PIC] / 1000000);
@@ -427,6 +448,49 @@ void dkr_gpu_times(unsigned* draw_ms, unsigned* vram_ms, unsigned* other_ms) {
     *other_ms = (unsigned)((g_ts_ns[TS_START] + g_ts_ns[TS_NONE]) / 1000000);
     memset(g_ts_ns, 0, sizeof g_ts_ns);
 }
+
+// 0.5.1j, from MSR-nx 0.8.0: one receipt line per render target drawn to in the last period: its
+// GPU draw time, its draws (and how many used fragment lighting) and its size. The time is between
+// timestamps at target changes, so a target's share is close but not exact. Call after
+// dkr_gpu_times.
+void dkr_target_report(void) {
+    for (int k = 0; k < MAX_SURF; k++) {
+        Surf* s = &g_surf[k];
+        unsigned ms = (unsigned)(g_surf_ns[k] / 1000000);
+        if (!s->used || s->depth || (!s->draws && !ms)) {
+            s->draws = 0;
+            s->lit_draws = 0;
+            continue;
+        }
+        msr_receipt("  target %08X %ux%u%s: %u ms, %u draws (%u lit)", s->addr, s->w, s->h,
+                    s->scaled ? " at the larger size" : "", ms, s->draws, s->lit_draws);
+        s->draws = 0;
+        s->lit_draws = 0;
+    }
+}
+
+// ---- 0.5.1j: frame capture and trace (port menu GPU test), from MSR-nx 0.8.1, 0.8.2 and 0.8.4 ------
+// Capture: for 60 top-screen pictures every GPU step is timed by itself, with a full barrier and a
+// timestamp before and after it, so its time is its own (the game runs slower meanwhile). Trace:
+// the same steps with no barriers added, each with the time the GPU's command reader reached it and
+// the time it (and all before it) finished, so the steps overlap as in normal play. The code is
+// after the submission section (it needs flush and the fences); the hooks are declared here.
+enum { CAP_DRAW = 0, CAP_KERNEL0 = 1, CAP_VRAM_UPLOAD = CAP_KERNEL0 + K_COUNT, CAP_SURF_UPLOAD, CAP_TEX_UPLOAD, CAP_LUT_UPLOAD,
+       CAP_READBACK, CAP_DMA, CAP_CLEAR, CAP_EMPTY, CAP_KINDS };
+#define CAP_MAX 32768
+#define CAP_FRAMES 60
+typedef struct {
+    u8 kind, frame, scaled, ez, lit, lights, tex, state;   // state: 1 depth test, 2 depth write, 4 blend, 8 alpha test, 16 stencil
+    u32 target, n, area;
+    u16 w, h;
+    u64 key;
+    u8 wbuf;           // draws: PICA w-buffer (depth from w; the shader must write it)
+    u8 list_start;     // the first step after a command list was submitted (deko3d clears caches there)
+    u8 pre;            // CAP_PRE_ bits: what was recorded between the step before and this one
+    float zn, zf;      // draws: the PICA depth mapping's near and far values (early depth needs both in 0..1)
+} CapOp;
+static CapOp* cap_begin(int kind);
+static void cap_end(CapOp* o);
 
 // Runs one of the vram_ops.inc kernels: q = four uvec4 parameters, n = invocations.
 static int ts_kind_of(int k) {
@@ -473,6 +537,7 @@ static void kernel_ex(int k, const u32 q[16], u32 n, const DkImage* src, const D
         dkSamplerDefaults(&smp);
         dkSamplerDescriptorInitialize(sd, &smp);
         dkCmdBufBindImageDescriptorSet(g_cmd, g_dyn_gpu + doff, 2);
+        g_cap_pre |= CAP_PRE_SET;
         dkCmdBufBindSamplerDescriptorSet(g_cmd, g_dyn_gpu + doff + 2 * sizeof(DkImageDescriptor), 1);
         g_desc_bound = 0;   // the draws' shared pool must be bound again
         if (src) {
@@ -486,7 +551,15 @@ static void kernel_ex(int k, const u32 q[16], u32 n, const DkImage* src, const D
     }
     DkShader const* sh = &g_k[k];
     dkCmdBufBindShaders(g_cmd, DkStageFlag_Compute, &sh, 1);
+    CapOp* co = cap_begin(CAP_KERNEL0 + k);
+    if (co) {   // lit, tex: writes, reads an image
+        co->target = q[0];
+        co->n = n;
+        co->tex = src != 0;
+        co->lit = dst != 0;
+    }
     dkCmdBufDispatchCompute(g_cmd, (n + 63) / 64, 1, 1);
+    cap_end(co);
     GPU_WORK();
     gpu_barrier();   // its kind's segment runs to the next mark, so this barrier counts with the kernel
 }
@@ -500,7 +573,13 @@ static void vram_upload(u32 a, u32 n) {
         u32 chunk = n > (4u << 20) ? (4u << 20) : n;
         u32 off = dyn_alloc((chunk + 3) & ~3u, 256);
         memcpy(g_dyn_cpu + off, g_mem + a, chunk);
+        CapOp* co = cap_begin(CAP_VRAM_UPLOAD);
+        if (co) {
+            co->target = a;
+            co->n = chunk;
+        }
         dkCmdBufCopyBuffer(g_cmd, g_dyn_gpu + off, g_vram_gpu + (a - VRAM_BASE), chunk);
+        cap_end(co);
         GPU_WORK();
         a += chunk;
         n -= chunk;
@@ -670,7 +749,14 @@ static void surf_upload(Surf* s) {
     dkImageViewDefaults(&v, &s->img);
     DkCopyBuf cb = {g_dyn_gpu + off, 0, 0};
     DkImageRect r = {0, 0, 0, s->w, s->h, 1};
+    CapOp* co = cap_begin(CAP_SURF_UPLOAD);
+    if (co) {
+        co->target = s->addr;
+        co->w = (u16)s->w;
+        co->h = (u16)s->h;
+    }
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &v, &r, 0);
+    cap_end(co);
     GPU_WORK();
     g_tex_written = 1;
     s->cpu_dirty = 0;
@@ -688,7 +774,14 @@ static void surf_readback(Surf* s) {
     dkImageViewDefaults(&v, &s->img);
     DkCopyBuf cb = {g_rb_gpu, 0, 0};
     DkImageRect r = {0, 0, 0, s->w, s->h, 1};
+    CapOp* co = cap_begin(CAP_READBACK);
+    if (co) {
+        co->target = s->addr;
+        co->w = (u16)s->w;
+        co->h = (u16)s->h;
+    }
     dkCmdBufCopyImageToBuffer(g_cmd, &v, &r, &cb, 0);
+    cap_end(co);
     GPU_WORK();
     flush(1);
     armDCacheFlush(g_rb_cpu, bytes);   // drop any stale lines before reading what the GPU wrote
@@ -1110,7 +1203,15 @@ static DkImage* tex_get(u32 paddr, u32 fmt, u32 w, u32 h) {
     dkImageViewDefaults(&iv, &hit->img);
     DkCopyBuf cb = {g_dyn_gpu + off, 0, 0};
     DkImageRect r = {0, 0, 0, w, h, 1};
+    CapOp* co = cap_begin(CAP_TEX_UPLOAD);
+    if (co) {
+        co->target = v;
+        co->w = (u16)w;
+        co->h = (u16)h;
+        co->n = fmt;
+    }
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &iv, &r, 0);
+    cap_end(co);
     GPU_WORK();
     g_tex_written = 1;
     g_tex_changes++;
@@ -1126,7 +1227,9 @@ static void lut_update(void) {
     dkImageViewDefaults(&iv, &g_lut_img);
     DkCopyBuf cb = {g_dyn_gpu + off, 0, 0};
     DkImageRect r = {0, 0, 0, 256, 24, 1};
+    CapOp* co = cap_begin(CAP_LUT_UPLOAD);
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &iv, &r, 0);
+    cap_end(co);
     GPU_WORK();
     g_tex_written = 1;
 }
@@ -1198,6 +1301,404 @@ static void dyn_next_segment(void) {
     g_dyn_pos = g_dyn_seg * DYN_SEG;
     g_program_uploaded = ~0u;   // the program copy lived in the segment left behind
 }
+
+static unsigned g_ab_draws;   // draws recorded (A/B's draws a picture; dk_draw counts them)
+
+// ---- 0.5.1j: frame capture, trace and A/B texture bindings (port menu GPU test) --------------------
+// Each step has 6 report slots: timestamps before and after, then for draws the fragment shader
+// invocations (pixels shaded) and the samples that passed the depth test, before and after. The
+// files go into this run's log folder (dkr_set_run_dir).
+#define CAP_SLOTS 6
+static char g_cap_dir[128] = "sdmc:/switch/albw-nx";
+void dkr_set_run_dir(const char* dir) { snprintf(g_cap_dir, sizeof g_cap_dir, "%s", dir); }
+static DkMemBlock g_cap_mem;
+static CapOp* g_cap_ops;
+static u32 g_cap_n;
+static volatile int g_cap_req;      // 1 capture, 2 trace (both passes): armed by the port menu, started at the next top-screen picture
+static int g_cap_left, g_cap_frame, g_cap_trace, g_cap_pass;
+static unsigned g_cap_flushes;
+// Trace: the CPU side of each picture (the graphics thread's time from latch to latch, and how long
+// it waited there for the GPU)
+static u64 g_cap_latch_ns[CAP_FRAMES + 2], g_cap_wait_ns[CAP_FRAMES + 2];
+static u64 g_last_latch_wait;   // the frame pacing wait at the last top-screen latch
+static volatile int g_desc_menu = 0;   // what the Texture bindings row asks for (the trace and A/B go back to it)
+static int g_ab_on;   // A/B bindings running (see ab_frame)
+static void cap_stamp(u32 slot) {
+    dkCmdBufReportCounter(g_cmd, DkCounter_Timestamp, dkMemBlockGetGpuAddr(g_cap_mem) + slot * 16);
+}
+static CapOp* cap_begin(int kind) {
+    if (g_cap_left <= 0 || !g_cap_ops || g_cap_n >= CAP_MAX) return 0;
+    u32 i = g_cap_n++;
+    if (g_cap_trace) {   // no barriers: when the GPU's front end reached the step
+        dkCmdBufReportCounter(g_cmd, DkCounter_TimestampPipelineTop, dkMemBlockGetGpuAddr(g_cap_mem) + CAP_SLOTS * i * 16);
+    } else {
+        dkCmdBufBarrier(g_cmd, DkBarrier_Full, 0);
+        cap_stamp(CAP_SLOTS * i);
+    }
+    if (kind == CAP_DRAW && !g_cap_trace) {
+        DkGpuAddr a = dkMemBlockGetGpuAddr(g_cap_mem) + (CAP_SLOTS * i + 2) * 16;
+        dkCmdBufReportCounter(g_cmd, DkCounter_FragmentShaderInvocations, a);
+        dkCmdBufReportCounter(g_cmd, DkCounter_SamplesPassed, a + 32);
+    }
+    CapOp* o = &g_cap_ops[i];
+    memset(o, 0, sizeof *o);
+    o->kind = (u8)kind;
+    o->frame = (u8)g_cap_frame;
+    o->list_start = g_cap_flushes != g_flushes;
+    g_cap_flushes = g_flushes;
+    o->pre = g_cap_pre;
+    g_cap_pre = 0;
+    return o;
+}
+static void cap_end(CapOp* o) {
+    if (!o) return;
+    u32 i = (u32)(o - g_cap_ops);
+    if (g_cap_trace) {   // when the step and everything before it finished
+        cap_stamp(CAP_SLOTS * i + 1);
+        return;
+    }
+    dkCmdBufBarrier(g_cmd, DkBarrier_Full, 0);
+    cap_stamp(CAP_SLOTS * i + 1);
+    if (o->kind == CAP_DRAW) {
+        DkGpuAddr a = dkMemBlockGetGpuAddr(g_cap_mem) + (CAP_SLOTS * i + 3) * 16;
+        dkCmdBufReportCounter(g_cmd, DkCounter_FragmentShaderInvocations, a);
+        dkCmdBufReportCounter(g_cmd, DkCounter_SamplesPassed, a + 32);
+    }
+}
+static const char* cap_kind_name(int k) {
+    static const char* kn[K_COUNT] = {"fill", "copy", "transfer", "store", "load", "texdecode", "screen", "transfer_img",
+                                      "copy_img", "hires", "texup", "imgcopy", "dump", "fbpic", "picstore", "picscreen"};
+    if (k == CAP_DRAW) return "draw";
+    if (k >= CAP_KERNEL0 && k < CAP_KERNEL0 + K_COUNT) return kn[k - CAP_KERNEL0];
+    switch (k) {
+    case CAP_VRAM_UPLOAD: return "vram_upload";
+    case CAP_SURF_UPLOAD: return "surf_upload";
+    case CAP_TEX_UPLOAD: return "tex_upload";
+    case CAP_LUT_UPLOAD: return "lut_upload";
+    case CAP_READBACK: return "readback";
+    case CAP_DMA: return "dma";
+    case CAP_CLEAR: return "clear";
+    case CAP_EMPTY: return "empty";
+    }
+    return "other";
+}
+static void cap_start(void) {
+    g_cap_trace = g_cap_req == 2;
+    g_cap_req = 0;
+    g_cap_flushes = g_flushes;
+    if (!g_cap_mem) {
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, g_dev, CAP_MAX * CAP_SLOTS * 16);
+        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+        g_cap_mem = dkMemBlockCreate(&mm);
+    }
+    if (!g_cap_ops) g_cap_ops = (CapOp*)malloc(CAP_MAX * sizeof(CapOp));
+    if (!g_cap_mem || !g_cap_ops) {
+        msr_receipt("capture: out of memory, not started");
+        return;
+    }
+    // the trace's first pass with a set per draw, its second with the shared set (same place, back to back)
+    if (g_cap_trace) {
+        g_desc_shared = g_cap_pass == 1;
+        g_x.valid = 0;
+        g_desc_bound = 0;
+    }
+    memset(dkMemBlockGetCpuAddr(g_cap_mem), 0, CAP_MAX * CAP_SLOTS * 16);
+    g_cap_n = 0;
+    g_cap_frame = 0;
+    g_cap_pre = 0;
+    g_cap_left = CAP_FRAMES;
+    msr_receipt("%s: started (%d top-screen pictures, 3D screen at %d.%dx, texture bindings %s)", g_cap_trace ? "trace" : "capture",
+                CAP_FRAMES, g_scale / 2, g_scale & 1 ? 5 : 0, g_desc_shared ? "shared" : "per draw");
+}
+
+// Trace: a step whose front-end time is not before the previous step's finish time waited for it
+// ("in a row"); one far after it found the GPU with nothing to do (the CPU had not sent it yet).
+static void trace_finish(void) {
+    const u8* base = (const u8*)dkMemBlockGetCpuAddr(g_cap_mem);
+    const char* mode = g_desc_shared ? "shared" : "per_draw";
+    char path[192];
+    snprintf(path, sizeof path, "%s/trace_%s.csv", g_cap_dir, mode);
+    FILE* f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "# ALBW-nx trace: %u steps over %d top-screen pictures, 3D screen at %d.%dx, texture bindings %s\n", g_cap_n, CAP_FRAMES,
+                g_scale / 2, g_scale & 1 ? 5 : 0, mode);
+        fprintf(f, "frame,kind,front_us,finish_us,after_prev_finish_us,list_start,set_bound_before,barrier_before,target_bound_before,target,larger,shader,lit,count\n");
+    }
+    double t_first = 0, prev_finish = 0, busy = 0, idle = 0, inrow_n = 0, overlap_n = 0;
+    double last_end = 0;
+    unsigned inrow_kind[CAP_KINDS] = {0}, list_starts = 0;
+    // by what was recorded before the step: [0] waited, [1] did not; causes: set, barrier, target, list start, none of them
+    unsigned cause_n[2][5] = {{0}};
+    double cause_wait_us[5] = {0};   // gap between the previous finish and this step's start, for the steps that waited
+    for (u32 i = 0; i < g_cap_n; i++) {
+        const CapOp* o = &g_cap_ops[i];
+        const u8* sl = base + CAP_SLOTS * i * 16;
+        u64 a = *(volatile const u64*)(sl + 8), b = *(volatile const u64*)(sl + 16 + 8);
+        if (!a || !b) continue;
+        double ta = dkTimestampToNs(a) / 1000.0, tb = dkTimestampToNs(b) / 1000.0;
+        if (!t_first) t_first = ta;
+        ta -= t_first;
+        tb -= t_first;
+        double after = prev_finish ? ta - prev_finish : 0;
+        if (prev_finish) {
+            int waited = after >= -1.0;
+            if (waited) {
+                inrow_n++;
+                if (o->kind < CAP_KINDS) inrow_kind[o->kind]++;
+            }
+            else overlap_n++;
+            if (after > 20.0) idle += after;
+            int any = 0;
+            for (int c = 0; c < 4; c++) {
+                int has = c == 3 ? o->list_start : (o->pre >> c) & 1;
+                if (!has) continue;
+                any = 1;
+                cause_n[waited ? 0 : 1][c]++;
+                if (waited && after > 0) cause_wait_us[c] += after;
+            }
+            if (!any) {
+                cause_n[waited ? 0 : 1][4]++;
+                if (waited && after > 0) cause_wait_us[4] += after;
+            }
+        }
+        if (o->list_start) list_starts++;
+        double s0 = ta > last_end ? ta : last_end;   // busy time: the union of [front, finish]
+        if (tb > s0) busy += tb - s0;
+        if (tb > last_end) last_end = tb;
+        if (f)
+            fprintf(f, "%u,%s,%.1f,%.1f,%.1f,%u,%u,%u,%u,%08X,%u,%016llX,%u,%u\n", o->frame, cap_kind_name(o->kind), ta, tb, after, o->list_start,
+                    o->pre & CAP_PRE_SET ? 1 : 0, o->pre & CAP_PRE_BARRIER ? 1 : 0, o->pre & CAP_PRE_TARGET ? 1 : 0,
+                    (unsigned)o->target, o->scaled, (unsigned long long)o->key, o->lit, (unsigned)o->n);
+        prev_finish = tb;
+    }
+    if (f) {
+        fprintf(f, "# frames: frame,graphics_thread_latch_to_latch_us,waited_for_gpu_at_latch_us\n");
+        for (int k = 1; k <= CAP_FRAMES; k++)
+            fprintf(f, "#f,%d,%.1f,%.1f\n", k, (g_cap_latch_ns[k] - g_cap_latch_ns[k - 1]) / 1000.0, g_cap_wait_ns[k] / 1000.0);
+        fclose(f);
+    }
+    double cpu = 0, wait = 0;
+    for (int k = 1; k <= CAP_FRAMES; k++) {
+        cpu += (g_cap_latch_ns[k] - g_cap_latch_ns[k - 1]) / 1e6;
+        wait += g_cap_wait_ns[k] / 1e6;
+    }
+    msr_receipt("trace: %u steps saved to %s%s (texture bindings %s)", g_cap_n, path, f ? "" : " (could not write the file)", mode);
+    if (g_cap_n >= CAP_MAX) msr_receipt("trace:   the step list filled up (%d): the last pictures are missing steps", CAP_MAX);
+    msr_receipt("trace:   GPU span %.2f ms a picture, busy %.2f ms, idle gaps over 20 us %.2f ms", last_end / CAP_FRAMES / 1000.0,
+                busy / CAP_FRAMES / 1000.0, idle / CAP_FRAMES / 1000.0);
+    msr_receipt("trace:   steps that waited for the one before: %.0f of %.0f (%u right after a command list was sent)", inrow_n,
+                inrow_n + overlap_n, list_starts);
+    for (int pass = 0; pass < 6; pass++) {
+        int best = -1;
+        for (int k = 0; k < CAP_KINDS; k++) if (inrow_kind[k] && (best < 0 || inrow_kind[k] > inrow_kind[best])) best = k;
+        if (best < 0) break;
+        msr_receipt("trace:     %-12s waited %u times", cap_kind_name(best), inrow_kind[best]);
+        inrow_kind[best] = 0;
+    }
+    {
+        static const char* cn[5] = {"a descriptor set bound", "a full barrier", "a render target bound", "a new command list", "none of these"};
+        msr_receipt("trace:   steps by what came just before them (a step can have several): waited / did not wait / gap before the waiting ones");
+        for (int c = 0; c < 5; c++)
+            msr_receipt("trace:     %-24s %6u / %6u / %.2f ms a picture", cn[c], cause_n[0][c], cause_n[1][c], cause_wait_us[c] / CAP_FRAMES / 1000.0);
+    }
+    msr_receipt("trace:   CPU: graphics thread %.2f ms a picture from latch to latch, %.2f ms of it waiting for the GPU", cpu / CAP_FRAMES,
+                wait / CAP_FRAMES);
+}
+static void cap_finish(void) {
+    flush(1);   // every step done and stamped
+    if (g_cap_trace) {
+        trace_finish();
+        g_cap_trace = 0;
+        if (g_cap_pass == 0) {   // the second pass, with the shared set, from the next picture
+            g_cap_pass = 1;
+            g_cap_req = 2;
+        } else {
+            g_cap_pass = 0;
+            if (!g_ab_on) g_desc_shared = g_desc_menu;   // A/B, if started meanwhile, keeps its turns
+            g_x.valid = 0;
+            g_desc_bound = 0;
+            msr_receipt("trace: done; texture bindings back to %s", g_desc_shared ? "shared" : "per draw");
+        }
+        return;
+    }
+    const u8* base = (const u8*)dkMemBlockGetCpuAddr(g_cap_mem);
+    double kind_us[CAP_KINDS] = {0};
+    unsigned kind_n[CAP_KINDS] = {0};
+    double lit_us = 0, unlit_us = 0, shaded = 0, passed = 0, ez_us = 0, late_us = 0, late_wbuf_us = 0, late_range_us = 0;
+    char path[192];
+    snprintf(path, sizeof path, "%s/capture.csv", g_cap_dir);
+    FILE* f = fopen(path, "w");
+    if (f) {
+        fprintf(f, "# ALBW-nx capture: %u steps over %d top-screen pictures, 3D screen at %d.%dx, texture bindings %s\n", g_cap_n, CAP_FRAMES,
+                g_scale / 2, g_scale & 1 ? 5 : 0, g_desc_shared ? "shared" : "per draw");
+        fprintf(f, "frame,kind,gpu_us,target,w,h,larger,shader,early_depth,lit,lights,textures,count,area,depth_test,depth_write,blend,alpha_test,stencil,"
+                   "w_buffer,depth_near,depth_far,pixels_shaded,pixels_passed\n");
+    }
+    for (u32 i = 0; i < g_cap_n; i++) {
+        const CapOp* o = &g_cap_ops[i];
+        const u8* sl = base + CAP_SLOTS * i * 16;
+        u64 t0 = *(volatile const u64*)(sl + 8), t1 = *(volatile const u64*)(sl + 16 + 8);
+        double us = (t0 && t1 && t1 >= t0) ? (dkTimestampToNs(t1) - dkTimestampToNs(t0)) / 1000.0 : -1;
+        u64 f0 = *(volatile const u64*)(sl + 32), f1 = *(volatile const u64*)(sl + 48);
+        u64 p0 = *(volatile const u64*)(sl + 64), p1 = *(volatile const u64*)(sl + 80);
+        u64 fsn = o->kind == CAP_DRAW && f1 >= f0 ? f1 - f0 : 0;
+        u64 psn = o->kind == CAP_DRAW && p1 >= p0 ? p1 - p0 : 0;
+        if (o->kind == CAP_DRAW && us >= 0) {
+            shaded += (double)fsn;
+            passed += (double)psn;
+            if (o->ez) ez_us += us;
+            else {
+                late_us += us;
+                if (o->wbuf) late_wbuf_us += us;
+                else late_range_us += us;
+            }
+        }
+        if (us >= 0 && o->kind < CAP_KINDS) {
+            kind_us[o->kind] += us;
+            kind_n[o->kind]++;
+            if (o->kind == CAP_DRAW) {
+                if (o->lit) lit_us += us;
+                else unlit_us += us;
+            }
+        }
+        if (f)
+            fprintf(f, "%u,%s,%.1f,%08X,%u,%u,%u,%016llX,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%.4f,%.4f,%llu,%llu\n", o->frame,
+                    cap_kind_name(o->kind), us, (unsigned)o->target, o->w, o->h, o->scaled, (unsigned long long)o->key, o->ez, o->lit,
+                    o->lights, o->tex, (unsigned)o->n, (unsigned)o->area, o->state & 1, (o->state >> 1) & 1, (o->state >> 2) & 1,
+                    (o->state >> 3) & 1, (o->state >> 4) & 1, o->wbuf, o->zn, o->zf, (unsigned long long)fsn, (unsigned long long)psn);
+    }
+    if (f) fclose(f);
+    msr_receipt("capture: %u steps saved to %s%s", g_cap_n, path, f ? "" : " (could not write the file)");
+    if (g_cap_n >= CAP_MAX) msr_receipt("capture:   the step list filled up (%d): the last pictures are missing steps", CAP_MAX);
+    // the empty steps: a barrier and two timestamps with nothing between, the cost every timed step carries
+    double floor_us = kind_n[CAP_EMPTY] ? kind_us[CAP_EMPTY] / kind_n[CAP_EMPTY] : 0;
+    msr_receipt("capture: an empty step takes %.1f us (in every step's time below; draws less that: %.2f ms a picture)", floor_us,
+                (kind_us[CAP_DRAW] - floor_us * kind_n[CAP_DRAW]) / CAP_FRAMES / 1000.0);
+    double total = 0;
+    for (int k = 0; k < CAP_KINDS; k++) if (k != CAP_EMPTY) total += kind_us[k];
+    msr_receipt("capture: GPU time per picture %.2f ms (each step on its own; normal play overlaps some of it)", total / CAP_FRAMES / 1000.0);
+    for (int pass = 0; pass < CAP_KINDS; pass++) {   // the kinds, most time first
+        int best = -1;
+        for (int k = 0; k < CAP_KINDS; k++) if (kind_n[k] && (best < 0 || kind_us[k] > kind_us[best])) best = k;
+        if (best < 0) break;
+        msr_receipt("capture:   %-12s %7.2f ms a picture, %5u steps", cap_kind_name(best), kind_us[best] / CAP_FRAMES / 1000.0,
+                    kind_n[best]);
+        kind_n[best] = 0;
+    }
+    msr_receipt("capture:   draws with lighting %.2f ms a picture, without %.2f ms", lit_us / CAP_FRAMES / 1000.0, unlit_us / CAP_FRAMES / 1000.0);
+    msr_receipt("capture:   draws with early depth %.2f ms, without %.2f ms (w-buffer %.2f, depth range outside 0..1 %.2f)",
+                ez_us / CAP_FRAMES / 1000.0, late_us / CAP_FRAMES / 1000.0, late_wbuf_us / CAP_FRAMES / 1000.0, late_range_us / CAP_FRAMES / 1000.0);
+    msr_receipt("capture:   pixels a picture: %.0f shaded, %.0f passed the depth test", shaded / CAP_FRAMES, passed / CAP_FRAMES);
+}
+static void cap_frame(void) {   // at each top-screen latch
+    if (g_cap_req && g_cap_left <= 0) {
+        cap_start();
+        g_cap_latch_ns[0] = msr_now_ns();
+        return;
+    }
+    if (g_cap_left <= 0) return;
+    if (!g_cap_trace) {   // the capture's floor: one empty step a picture
+        CapOp* ce = cap_begin(CAP_EMPTY);
+        cap_end(ce);
+    }
+    g_cap_frame++;
+    if (g_cap_frame < CAP_FRAMES + 2) {
+        g_cap_latch_ns[g_cap_frame] = msr_now_ns();
+        g_cap_wait_ns[g_cap_frame] = g_last_latch_wait;
+    }
+    if (--g_cap_left == 0) cap_finish();
+}
+
+// A/B texture bindings (from MSR-nx 0.8.4): the shared set and a set per draw take turns, 10 s each,
+// for as long as it is on. Each turn's first 2 s are left out (a change of setting settles there).
+// A receipt line per turn: pictures a second, draws a picture, and how long the graphics thread
+// waited for the GPU a picture (high: the GPU is the limit; near zero: the CPU side is). While the
+// port menu is open the turn is put on hold and started over when it closes (the game is paused).
+static volatile int g_ab_req;   // 1 start, 2 stop
+static volatile int g_ab_hold;  // the port menu is open
+static u64 g_ab_t0;
+static unsigned g_ab_frames, g_ab_draws0;
+static u64 g_ab_wait;
+static double g_ab_last_fps[2];
+static void ab_turn_restart(u64 now) {
+    g_ab_t0 = now;
+    g_ab_frames = 0;
+    g_ab_wait = 0;
+    g_ab_draws0 = g_ab_draws;
+}
+static void ab_frame(void) {
+    u64 now = msr_now_ns();
+    if (g_ab_req) {
+        int on = g_ab_req == 1;
+        g_ab_req = 0;
+        if (on && !g_ab_on) {
+            g_ab_on = 1;
+            g_desc_shared = 1;
+            g_x.valid = 0;
+            g_desc_bound = 0;
+            ab_turn_restart(now);
+            msr_receipt("ab: started (10 s turns, the first 2 s of each left out)");
+        }
+        if (!on && g_ab_on) {
+            g_ab_on = 0;
+            g_desc_shared = g_desc_menu;
+            g_x.valid = 0;
+            g_desc_bound = 0;
+            msr_receipt("ab: stopped; texture bindings back to %s", g_desc_shared ? "shared" : "per draw");
+        }
+    }
+    if (!g_ab_on) return;
+    if (g_ab_hold) {
+        ab_turn_restart(now);
+        return;
+    }
+    u64 el = now - g_ab_t0;
+    if (el < 2000000000ull) {
+        g_ab_frames = 0;
+        g_ab_wait = 0;
+        g_ab_draws0 = g_ab_draws;
+        return;
+    }
+    g_ab_frames++;
+    g_ab_wait += g_last_latch_wait;
+    if (el < 10000000000ull) return;
+    double secs = (el - 2000000000ull) / 1e9, fps = g_ab_frames / secs;
+    int m = g_desc_shared ? 1 : 0;
+    g_ab_last_fps[m] = fps;
+    msr_receipt("ab: %s: %.1f pictures a second, %.0f draws a picture, waited for the GPU %.2f ms a picture",
+                m ? "shared  " : "per draw", fps, g_ab_frames ? (double)(g_ab_draws - g_ab_draws0) / g_ab_frames : 0.0,
+                g_ab_frames ? g_ab_wait / 1e6 / g_ab_frames : 0.0);
+    if (g_ab_last_fps[0] > 0 && g_ab_last_fps[1] > 0)
+        msr_receipt("ab:   last two turns: shared %.1f, per draw %.1f (%+.1f)", g_ab_last_fps[1], g_ab_last_fps[0], g_ab_last_fps[1] - g_ab_last_fps[0]);
+    g_desc_shared = !g_desc_shared;
+    g_x.valid = 0;
+    g_desc_bound = 0;
+    ab_turn_restart(now);
+}
+// The port menu opened (1) or closed (0): A/B holds its turn while it is open; a capture, trace or
+// A/B chosen on the GPU test row starts when it closes.
+void dkr_gpu_test_menu(int open) {
+    g_ab_hold = open;
+    if (open) return;
+    int m = g_gpu_test_pending;
+    g_ab_req = m == 5 ? 1 : 2;
+    if ((m == 3 || m == 4) && !g_cap_req && g_cap_left <= 0 && !g_cap_pass) {
+        g_cap_req = m == 3 ? 1 : 2;
+        msr_receipt("%s: armed; it starts at the next top-screen picture", m == 3 ? "capture" : "trace");
+    }
+}
+void dkr_set_draw_opts(int shared_desc, int state_cache) {
+    g_x.valid = 0;   // Option A: a kept translation does not outlive a setting change
+    g_desc_menu = shared_desc;
+    // 0.5.1j: A/B and the trace set the bindings themselves, and go back to the row's choice after
+    if (!g_ab_on && !g_cap_trace && !g_cap_pass && g_cap_req != 2) g_desc_shared = shared_desc;
+    g_state_cache = state_cache;
+}
+// For the frame counter: -1 when A/B is off, else the texture bindings of the current turn (1 shared)
+int dkr_ab_mode(void) { return g_ab_on ? (g_desc_shared ? 1 : 0) : -1; }
+// For the speed report: the texture bindings in use now (A/B and the trace change them)
+int dkr_desc_shared_now(void) { return g_desc_shared; }
 
 // ---- the shared descriptor set (0.5.1, see DESC_IMG_N) ------------------------------------------
 // Room for n more image slots in this part, or move to the next part (a flush: called where a draw
@@ -1635,18 +2136,29 @@ static int dk_draw(int indexed) {
     // new list has none of the kept binds
     if (fast && g_flushes != f_entry) { fast = 0; vals_same = 0; }
     // ---- phase C: commands
-    ts_mark(TS_DRAW);
+    {   // 0.5.1j: draw time by render target (dkr_target_report)
+        int slot = (int)(cs - g_surf);
+        ts_mark(slot >= 0 && slot < MAX_SURF ? TS_SURF0 + slot : TS_DRAW);
+    }
     if (g_bound_color != cs || g_bound_depth != ds) {
         DkImageView cv, dv;
         dkImageViewDefaults(&cv, &cs->img);
         if (ds) dkImageViewDefaults(&dv, &ds->img);
         dkCmdBufBindRenderTarget(g_cmd, &cv, ds ? &dv : NULL);
+        g_cap_pre |= CAP_PRE_TARGET;
         g_state_valid = 0;   // a new render target: viewport, scissor and the rest bound again
         g_tex_written = 1;   // the target drawn so far may be sampled from now on
         g_bound_color = cs;
         g_bound_depth = ds;
     }
     if (cs->clear_pending || (ds && ds->clear_pending)) {
+        CapOp* cc = cap_begin(CAP_CLEAR);
+        if (cc) {
+            cc->target = cs->addr;
+            cc->w = (u16)cs->sw;
+            cc->h = (u16)cs->sh;
+            cc->scaled = (u8)cs->scaled;
+        }
         DkScissor full = {0, 0, cs->sw, cs->sh};
         dkCmdBufSetScissors(g_cmd, 0, &full, 1);
         DkColorWriteState all;
@@ -1665,6 +2177,7 @@ static int dk_draw(int indexed) {
             GPU_WORK();
             ds->clear_pending = 0;
         }
+        cap_end(cc);
         g_state_valid = 0;   // the clear bound its own scissor and color mask
     }
     if (fast && !g_state_valid) { fast = 0; vals_same = 0; }   // the target bound again or cleared: everything bound again
@@ -1732,12 +2245,14 @@ static int dk_draw(int indexed) {
     // (see g_tex_written) is made here when an image was written since
     if (vals_same && g_tex_written) {
         dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        g_cap_pre |= CAP_PRE_BARRIER;
         g_tex_written = 0;
         g_kept_waits++;
     }
     if (!vals_same || g_reuse_test == 2) {   // descriptors and textures bound (new values, or a full derivation; 0.5.1b: Reuse test 2 always)
     if (shared && g_tex_written) {   // see g_tex_written
         dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        g_cap_pre |= CAP_PRE_BARRIER;
         g_tex_written = 0;
         g_tex_waits++;
     }
@@ -1746,12 +2261,14 @@ static int dk_draw(int indexed) {
         if (!g_desc_bound) {
             DkGpuAddr pool = dkMemBlockGetGpuAddr(g_desc_mem);
             dkCmdBufBindImageDescriptorSet(g_cmd, pool, DESC_IMG_N);
+            g_cap_pre |= CAP_PRE_SET;
             dkCmdBufBindSamplerDescriptorSet(g_cmd, pool + DESC_IMG_N * sizeof(DkImageDescriptor), DESC_SMP_N);
             g_desc_bound = 1;
         }
     } else {
         dkCmdBufBindImageDescriptorSet(g_cmd, g_dyn_gpu + doff, 4);
         dkCmdBufBindSamplerDescriptorSet(g_cmd, g_dyn_gpu + doff + 4 * sizeof(DkImageDescriptor), 4);
+        g_cap_pre |= CAP_PRE_SET;
         g_desc_bound = 0;
         g_tex_written = 0;   // binding a set of its own waits for what came before (see g_tex_written)
     }
@@ -1760,6 +2277,8 @@ static int dk_draw(int indexed) {
     dkCmdBufBindTextures(g_cmd, DkStage_Fragment, 0, th, 4);
     }
     PH(4);
+    u8 cap_state = 0;   // 0.5.1j: for the capture (set when the draw state is derived; Translated keeps none)
+    u32 cap_area = 0;
     if (fast && g_reuse_test != 3) { sh[0] = g_x.sh[0]; sh[1] = g_x.sh[1]; ez = g_x.ez; }
     else {
     // test14: one kept translation per structure (shaders, render state), looked up by a hash of
@@ -1794,6 +2313,9 @@ static int dk_draw(int indexed) {
         }
     }
     sh[0] = e->sh[0]; sh[1] = e->sh[1]; ez = e->ez;
+    cap_state = (u8)((e->dss.depthTestEnable ? 1 : 0) | (e->dss.depthWriteEnable ? 2 : 0) | (e->cst.blendEnableMask ? 4 : 0) |
+                     (r[0x104] & 1 ? 8 : 0) | (e->dss.stencilTestEnable ? 16 : 0));
+    cap_area = e->sc.width * e->sc.height;
     { static DkRasterizerState last; if (cache && !memcmp(&last, &e->rs, sizeof e->rs)) g_state_binds_skipped++; else { dkCmdBufBindRasterizerState(g_cmd, &e->rs); last = e->rs; } }
     { static DkColorState last; if (cache && !memcmp(&last, &e->cst, sizeof e->cst)) g_state_binds_skipped++; else { dkCmdBufBindColorState(g_cmd, &e->cst); last = e->cst; } }
     { static DkBlendState last; if (cache && !memcmp(&last, &e->bs, sizeof e->bs)) g_state_binds_skipped++; else { dkCmdBufBindBlendStates(g_cmd, 0, &e->bs, 1); last = e->bs; } }
@@ -1844,17 +2366,41 @@ static int dk_draw(int indexed) {
     PH(5);
     u32 mode = (r[0x25E] >> 8) & 3;
     DkPrimitive prim = mode == 1 ? DkPrimitive_TriangleStrip : mode == 2 ? DkPrimitive_TriangleFan : DkPrimitive_Triangles;
+    int lit = (r[0x8F] & 1) && !(r[0x1C6] & 1);
+    cs->draws++;
+    if (lit) cs->lit_draws++;
+    CapOp* co = g_gpu_test == 1 ? 0 : cap_begin(CAP_DRAW);
+    if (co) {
+        co->target = cs->addr;
+        co->w = (u16)cs->sw;
+        co->h = (u16)cs->sh;
+        co->scaled = (u8)cs->scaled;
+        co->key = pica_fs_key();
+        co->ez = (u8)ez;
+        co->lit = (u8)lit;
+        co->lights = lit ? (u8)((r[0x1C2] & 7) + 1) : 0;
+        co->tex = (u8)(r[0x80] & 7);
+        co->n = n;
+        co->area = cap_area;
+        float zs = pica_f24(r[0x4D]), zo = pica_f24(r[0x4E]);
+        co->wbuf = !(r[0x6D] & 1);
+        co->zn = zo;
+        co->zf = zo - zs;
+        co->state = cap_state;
+    }
     if (g_gpu_test == 1) {}   // GPU test: everything but the draw itself
     else if (indexed) {
         dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint16, g_dyn_gpu + ioff);
         dkCmdBufDrawIndexed(g_cmd, prim, n, 1, 0, 0, 0);
         GPU_WORK();
     } else { dkCmdBufDraw(g_cmd, prim, n, 1, 0, 0); GPU_WORK(); }
+    cap_end(co);
     g_state_valid = 1;   // what this list has bound is now known (state uploads: on change)
     if (r[0x113] && ((r[0x107] >> 8) & 0xF)) cs->gpu_dirty = 1;
     surf_written(cs);
     PH(6);
     g_draws_total++;
+    g_ab_draws++;
     if (++g_draws_since_flush >= 256) flush(0);
     return 1;
 }
@@ -2200,7 +2746,13 @@ static int dk_gx(int op, const u32* d) {
             store_range(src, n);
             vram_will_write(dst, n);
             ts_mark(TS_VRAM);
+            CapOp* co = cap_begin(CAP_DMA);
+            if (co) {
+                co->target = dst;
+                co->n = n;
+            }
             dkCmdBufCopyBuffer(g_cmd, g_vram_gpu + (src - VRAM_BASE), g_vram_gpu + (dst - VRAM_BASE), n);
+            cap_end(co);
             GPU_WORK();
             gpu_barrier();
             vram_touch(dst, n);
@@ -2244,15 +2796,23 @@ static void dk_latch(int screen) {
     g_pace_fence[i] = g_last_fence;
     g_pace_valid[i] = 1;
     g_pace_n++;
-    if (!g_pacing) return;
+    static u64 wait_since_top;   // 0.5.1j: the pacing waits since the last top-screen latch
     u32 old = (g_pace_n + 0) % (PACE_DEPTH + 1);   // the oldest of the ring: PACE_DEPTH latches back
-    if (!g_pace_valid[old]) return;
-    u64 t0 = armTicksToNs(armGetSystemTick());
-    dkFenceWait(&g_pace_fence[old], -1);
-    u64 dt = armTicksToNs(armGetSystemTick()) - t0;
-    g_pace_valid[old] = 0;
-    g_pace_wait_ns += dt;
-    if (dt > g_pace_wait_max_ns) g_pace_wait_max_ns = dt;
+    if (g_pacing && g_pace_valid[old]) {
+        u64 t0 = armTicksToNs(armGetSystemTick());
+        dkFenceWait(&g_pace_fence[old], -1);
+        u64 dt = armTicksToNs(armGetSystemTick()) - t0;
+        g_pace_valid[old] = 0;
+        g_pace_wait_ns += dt;
+        if (dt > g_pace_wait_max_ns) g_pace_wait_max_ns = dt;
+        wait_since_top += dt;
+    }
+    if (screen == 0) {   // 0.5.1j: the capture, trace and A/B count top-screen pictures
+        g_last_latch_wait = wait_since_top;
+        wait_since_top = 0;
+        cap_frame();
+        ab_frame();
+    }
 }
 
 // The screens, converted on the GPU from its VRAM into out (top 400x240 then bottom 320x240, RGBA8,

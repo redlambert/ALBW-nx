@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.5.1i"
+#define MSR_VERSION "0.5.1j"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -1087,6 +1087,10 @@ int main(int argc, char** argv) {
     snprintf(g_run_dir, sizeof g_run_dir, DIR "/switchlogs/run%03d", n);
     mkdir(g_run_dir, 0777);
     albw_ui_set_dir(g_run_dir);   // 0.5.1d: the page's pane dumps (albw_ui.c)
+    {
+        void dkr_set_run_dir(const char* dir);   // gpu/dk/dk_pica.c
+        dkr_set_run_dir(g_run_dir);   // 0.5.1j: the capture and trace files
+    }
     if (!g_debug) {   // keep the last thirty runs
         DirHandle* d = opendir(DIR "/switchlogs");
         char old[160], f[300];
@@ -1220,17 +1224,22 @@ int main(int argc, char** argv) {
                 unsigned gd, gv, go;
                 dkr_gpu_times(&gd, &gv, &go);
                 msr_receipt("  GPU time: draws %u ms, VRAM work %u ms, elsewhere or idle %u ms", gd, gv, go);
+                {
+                    void dkr_target_report(void);   // 0.5.1j: draw time by render target
+                    dkr_target_report();
+                }
                 {   // switch-test6: the per-draw cost and what the two draw switches saved
                     void dkr_draw_stats(unsigned* desc_written, unsigned* push_skipped, unsigned* bind_skipped);
                     unsigned dw, ps, bsk;
                     dkr_draw_stats(&dw, &ps, &bsk);
                     extern int g_gpu_test_mode;
                     unsigned dkr_draw_total(void);
+                    int dkr_desc_shared_now(void);   // 0.5.1j: A/B and the trace change the bindings for a while
                     unsigned dn = dkr_draw_total();   // test14: every draw recorded (fragment shader lookups skip kept translations)
                     msr_receipt("  per draw: %.1f us of GPU time over %u draws (texture bindings %s, state uploads %s, GPU test %s); %u descriptors written, %u uniform uploads and %u state binds skipped",
-                                dn ? gd * 1000.0 / dn : 0.0, dn, g_set.desc_per_draw ? "per draw" : "shared",
+                                dn ? gd * 1000.0 / dn : 0.0, dn, dkr_desc_shared_now() ? "shared" : "per draw",
                                 g_set.state_every ? "every draw" : "on change",
-                                g_gpu_test_mode == 0 ? "off" : g_gpu_test_mode == 1 ? "skip draws" : "flat pixels", dw, ps, bsk);
+                                g_gpu_test_mode == 1 ? "skip draws" : g_gpu_test_mode == 2 ? "flat pixels" : "off", dw, ps, bsk);
                     unsigned dkr_tex_wait_stat(void);
                     msr_receipt("  shared bindings: %u waits for a texture or render target write before a draw", dkr_tex_wait_stat());
                     {

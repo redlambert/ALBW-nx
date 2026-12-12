@@ -14,6 +14,11 @@ void dkr_set_draw_opts(int shared_desc, int state_cache);   // gpu/dk/dk_pica.c
 void fp_set_enabled(int on);   // gpu/frame_plan.c
 void dkr_set_gpu_test(int m);   // gpu/dk/dk_pica.c
 int g_gpu_test_mode;   // switch-test10: 0 off, 1 skip draws, 2 flat pixels (this session only, not saved)
+                       // 0.5.1j: 3 capture 1 s, 4 trace 2 s, 5 A/B bindings (started when the menu closes)
+#define GPU_TEST_N 6
+static const char* const k_gpu_test_names[GPU_TEST_N] = {"Off", "Skip draws", "Flat pixels", "Capture 1 s", "Trace 2 s", "A/B bindings"};
+void dkr_gpu_test_menu(int open);   // gpu/dk/dk_pica.c
+int dkr_ab_mode(void);              // gpu/dk/dk_pica.c
 void dkr_set_img_path(int on);    // gpu/dk/dk_pica.c
 void dkr_set_pic_path(int on);    // gpu/dk/dk_pica.c (test12)
 void dkr_set_xlate(int mode);     // gpu/dk/dk_pica.c (Option A: 1 translated, 0 full, 2 check)
@@ -258,7 +263,7 @@ static void draw(void) {
             label = "Reuse test"; snprintf(v, sizeof v, "< %s >", k_reuse[g_reuse & 3]);
         }
         else if (r == ROW_DESC) { label = "Texture bindings"; snprintf(v, sizeof v, "< %s >", g_set.desc_per_draw ? "Per draw" : "Shared"); }
-        else if (r == ROW_GPUTEST) { static const char* gn[3] = {"Off", "Skip draws", "Flat pixels"}; label = "GPU test"; snprintf(v, sizeof v, "< %s >", gn[g_gpu_test_mode]); }
+        else if (r == ROW_GPUTEST) { label = "GPU test"; snprintf(v, sizeof v, "< %s >", k_gpu_test_names[g_gpu_test_mode]); }
         else if (r == ROW_SKIP) { label = "Skip unseen work"; snprintf(v, sizeof v, "< %s >", g_set.noskip ? "Off" : "On"); }
         else if (r == ROW_STATE) { label = "State uploads"; snprintf(v, sizeof v, "< %s >", g_set.state_every ? "Every draw" : "On change"); }
         else if (r == ROW_SCALE) { static const char* sn[3] = {"1x (native)", "1.5x", "2x"}; label = "3D screen resolution"; snprintf(v, sizeof v, "< %s >", sn[g_set.scale]); }
@@ -294,6 +299,11 @@ static void open_menu(int open) {
     g_dirty = 1;
     msr_receipt("menu: %s", open ? "opened (game paused)" : "closed");
     if (!open) save();
+    dkr_gpu_test_menu(open);   // 0.5.1j: a capture, trace or A/B starts as the menu closes
+    if (!open && (g_gpu_test_mode == 3 || g_gpu_test_mode == 4)) {   // those two run once: the row goes back to Off
+        g_gpu_test_mode = 0;
+        dkr_set_gpu_test(0);
+    }
 }
 
 u32 port_menu_input(u64 held) {
@@ -352,9 +362,9 @@ u32 port_menu_input(u64 held) {
             g_dirty = 1;
         }
         if (dx && g_row == ROW_GPUTEST) {
-            g_gpu_test_mode = (g_gpu_test_mode + 3 + dx) % 3;
+            g_gpu_test_mode = (g_gpu_test_mode + GPU_TEST_N + dx) % GPU_TEST_N;
             dkr_set_gpu_test(g_gpu_test_mode);
-            msr_receipt("menu: GPU test %s", g_gpu_test_mode == 0 ? "off" : g_gpu_test_mode == 1 ? "skip draws" : "flat pixels");
+            msr_receipt("menu: GPU test %s", k_gpu_test_names[g_gpu_test_mode]);
             g_dirty = 1;
         }
         if ((dx || (down & HidNpadButton_A)) && g_row == ROW_SKIP) {
@@ -473,11 +483,14 @@ void port_menu_layout(Rect* t, Rect* b) {
 static u32 g_fps_px[FPS_W * FPS_H];
 const u32* port_menu_fps(int fps10) {
     static int last = -1;
-    if (fps10 == last) return 0;
-    last = fps10;
+    int ab = dkr_ab_mode();   // 0.5.1j: during A/B bindings, S (shared) or P (per draw) after the number
+    int key = fps10 * 4 + ab + 1;
+    if (key == last) return 0;
+    last = key;
     for (int i = 0; i < FPS_W * FPS_H; i++) g_fps_px[i] = RGBA(0, 0, 0);
     char t[32];
-    snprintf(t, sizeof t, "%2d.%d fps", fps10 / 10, fps10 % 10);
+    if (ab < 0) snprintf(t, sizeof t, "%2d.%d fps", fps10 / 10, fps10 % 10);
+    else snprintf(t, sizeof t, "%2d.%d %s", fps10 / 10, fps10 % 10, ab ? "S" : "P");
     text_to(g_fps_px, FPS_W, FPS_H, 4, 4, t, fps10 >= 290 ? RGBA(120, 255, 140) : fps10 >= 200 ? RGBA(255, 220, 90) : RGBA(255, 110, 90));
     return g_fps_px;
 }

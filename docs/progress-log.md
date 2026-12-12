@@ -2,6 +2,50 @@
 
 Newest first.
 
+## 2026-12-12: 0.5.1j, GPU measuring tools for the slow spots (run010)
+
+- run010 (0.5.1i, 1.5x, outside overclock on: CPU 1581, GPU 460): Alec reports the flicker about 99%
+  gone (one frame seen in 5 to 10 minutes), menus stable, and small shader glitches entering some
+  buildings. The fs lines show the stand-ins while new shaders compile on the Switch (291 compiled
+  by the end, saved to shadercache11), so those should only show on a first visit
+- Slow spots: 3 stretches (about 540 to 555 s, 600 to 620 s, 630 to 640 s), 43 to 53 pictures a
+  second. In each, about 280 draws a game frame against about 90 normally (up to 64,600 per 5 s),
+  the GPU busy 97% (idle 150 to 700 ms per 5 s), the game thread mostly idle waiting for the
+  graphics thread. Over all 157 reports, GPU draw time is close to 60 us times the draw count with
+  almost nothing fixed: a cost per draw, not per pixel. Texture bindings were Per draw throughout
+- MSR-nx hit the same cost: 0.8.3's one shared descriptor set gave +6 to +21.6 (most +10 to +13)
+  there. ALBW-nx has that set (0.5.1) but Per draw is the default because Shared made the flicker
+  far worse in run004, when Draw state was Translated (itself the text flicker's source). Not yet
+  known whether Shared is clean with Draw state Check
+- Checked against MSR-nx: its 0.8.6 lighting change (light values once a draw) is not needed here.
+  ALBW draws every draw with fs_straight.c's specialized shaders, which already take the lights
+  from pica_fs_consts once a draw (run010: 0 draws on the general shader). The other MSR-nx speed
+  changes are in ALBW or were taken out of MSR-nx for no gain (0.7.9). Missing: the measuring tools
+- Noted in the code, not changed yet: with Shared, a draw after any render target change or image
+  upload makes a full barrier (g_tex_written); the 256-draw flush also restarts the shared set's
+  binding
+- 0.5.1j (no change to how anything is drawn when the new rows are off):
+  - Receipt: a line per render target every 5 s (draw time, draws, lit draws, size), MSR-nx 0.8.0
+  - GPU test row: Capture 1 s, Trace 2 s, A/B bindings (from MSR-nx 0.8.1, 0.8.2, 0.8.4). They
+    start when the port menu closes (the game is paused while it is open). Capture and Trace run
+    once and set the row back to Off
+  - Capture: 60 top-screen pictures, every draw, clear, kernel, upload, readback and copy timed on
+    its own between full barriers, with pixels shaded and passed for draws. capture.csv in the run
+    folder and a receipt summary by kind
+  - Trace: 60 pictures with Per draw, then 60 with Shared, back to back, no barriers added (front
+    end and finish time of each step). trace_per_draw.csv and trace_shared.csv in the run folder,
+    receipt summaries (span, busy, idle gaps, steps that waited for the one before, by kind)
+  - A/B bindings: Shared and Per draw take 10 s turns (first 2 s of each left out) until the row is
+    changed; a receipt line per turn. Held while the menu is open. The frame counter shows S or P
+    after the number during it
+  - The per draw receipt line shows the bindings actually in use (A/B and the trace change them)
+  - Review before upload added: every traced or captured step records what was recorded just
+    before it (a descriptor set bound, a full barrier, a render target bound; and whether it opens
+    a command list), in the CSVs and as a trace summary of waits by cause. That is what tells which
+    fix the per-draw time needs. The capture times one empty step a picture (a barrier and two
+    timestamps) and reports draw time less that floor (MSR-nx 0.8.3 found every timed step carries
+    10 to 30 us of its own). A receipt line if a capture or trace runs out of room (32768 steps)
+
 ## 2026-12-10: 0.5.1i, the flicker back (run009)
 
 - run009 (0.5.1h, 3D at 1.5x, outside overclock on, first time past the lamp into the Sanctuary

@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-07 (0.5.1i).
+on 2026-12-12 (0.5.1j).
 
 ## What this is
 
@@ -139,8 +139,10 @@ on 2026-12-07 (0.5.1i).
    One theory, not tested: the GPU's descriptor cache holds lines covering slots written later
    (0.5.1 removed upstream's per-write `DkInvalidateFlags_Descriptors`). Shared matters for speed:
    in MSR-nx it gave +10 to 13 fps, and run003 shows the GPU is the limit in busy scenes
-3. Speed at stock clocks and at 1.5x: needs a run on a build with the flicker fixed. Screen
-   buffers 3 and the faster VRAM copies have not been judged yet
+3. Speed at 1.5x: run010 (0.5.1i, flicker fixed, overclocked) holds 60 nearly everywhere but dips
+   to 43 to 53 where the draw count triples (often water). GPU bound, about 60 us per draw. Alec
+   wants real optimization first and a GPU-only overclock as a last resort. 0.5.1j has the tools to
+   find where the per-draw time goes. Screen buffers 3 has not been judged yet. Stock clocks after
 4. Upstream known issue: bottom screen highlights on spots without a button. 0.5.1c fixed the
    tabs and the Items page leaks (see the progress log). Still open: pin delete button, an unplaced
    pin, empty item slots, the 26x40 button at 0,179 on the Items page. Fix them from the
@@ -148,12 +150,22 @@ on 2026-12-07 (0.5.1i).
 5. Upstream known issue: a lost frame crossing overworld screen edges. Alec chose to leave it
    out: the game's own area-change code is the cost, not file reads
 
+0.5.1e to 0.5.1i: see the progress log (the bottom screen page, the pointer, the lamp softlock, the
+large-picture switching, Draw state Check by default). run010 on 0.5.1i: flicker about 99% gone.
+
+0.5.1j (to be uploaded): GPU measuring tools on the GPU test row (Capture 1 s, Trace 2 s, A/B
+bindings) and a receipt line per render target. See the progress log for run010's slow spots.
+
 ## Next step
 
-Have Alec upload the 0.5.1i zip, run the build command once, then from a save before the lamp (or a
-new game) get the lamp and equip it with the D-pad and A only. Check in the receipt: no page
-opened by the port on the Items panel, "page up without pausing", the Gm_Explain lines, the Items
-page button list (slots, "all slots", Y slot), the highlight moves, the shader install times.
+The slow spots (open problem 3): run010 showed about 60 us of GPU time per draw and about 3 times
+the usual draw count where it dips. Alec's 0.5.1j session at a slow spot (standing still, Frame
+counter on): A/B bindings for about a minute, Trace 2 s, Capture 1 s, then Screen buffers 3, then
+Texture bindings Shared for a few minutes of normal play watching for flicker. Read: the ab lines
+(Shared against Per draw), both trace summaries (what waits, and on what), the capture's split by
+kind and its pixel counts, the target lines. Then fix what they show: most likely the per-draw
+descriptor binds (make Shared clean, starting with its full barrier on every render target change),
+then the VRAM copies (about 2.5 ms a picture everywhere).
 
 ## Touch menus: what other ports do (researched Dec 2026)
 
