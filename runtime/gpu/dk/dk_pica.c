@@ -287,6 +287,7 @@ static const DkShader* g_flat_fsh;
 // 5 (A/B bindings) start when the port menu closes (dkr_gpu_test_menu), since the game is paused
 // while it is open.
 static volatile int g_gpu_test_pending;
+static volatile int g_upload_wait = 1;   // 0.5.1l: see wait_before_overwrite
 // 0.5.1j: what was recorded since the last captured or traced step, so a step that waited can be
 // matched to its cause: 1 a descriptor set bound (a draw's own set, the shared set, a kernel's set),
 // 2 a full barrier, 4 a render target bound
@@ -296,6 +297,7 @@ static u8 g_cap_pre;
 #define CAP_PRE_TARGET 4
 void dkr_set_gpu_test(int m) {
     g_gpu_test = m == 1 || m == 2 ? m : 0;
+    g_upload_wait = m != 6;   // 0.5.1l: "No upload waits"
     g_gpu_test_pending = m;
     g_x.valid = 0;
 }
@@ -365,6 +367,20 @@ void dkr_draw_stats(unsigned* desc_written, unsigned* push_skipped, unsigned* bi
 }
 unsigned dkr_tex_wait_stat(void) { unsigned v = g_tex_waits; g_tex_waits = 0; return v; }
 #define GPU_WORK() (g_clean = 0)
+// 0.5.1l: before an image the draws sample is written over in place (a texture whose pixels the game
+// changed, the light tables, a render target from the CPU), wait for the GPU to finish what was
+// recorded before. Draws recorded earlier sample the old pixels; without the wait the copy could run
+// while they still had not, and they drew with the new or half-written pixels. Per draw texture
+// bindings hid this (binding a set waits for the draw before), Shared showed it as UI and text
+// flicker (run012). Off only through the GPU test row's "No upload waits", to see it come back.
+static unsigned g_upload_waits;   // per report
+static void wait_before_overwrite(void) {
+    if (!g_upload_wait || g_clean) return;   // g_clean: nothing recorded since the last full barrier
+    dkCmdBufBarrier(g_cmd, DkBarrier_Full, 0);
+    g_upload_waits++;
+    g_cap_pre |= CAP_PRE_BARRIER;
+}
+unsigned dkr_upload_wait_stat(void) { unsigned v = g_upload_waits; g_upload_waits = 0; return v; }
 static void gpu_barrier(void) {
     g_barriers_asked++;
     if (g_sync_mode >= 1 && g_clean) return;
@@ -749,6 +765,7 @@ static void surf_upload(Surf* s) {
     dkImageViewDefaults(&v, &s->img);
     DkCopyBuf cb = {g_dyn_gpu + off, 0, 0};
     DkImageRect r = {0, 0, 0, s->w, s->h, 1};
+    wait_before_overwrite();   // 0.5.1l
     CapOp* co = cap_begin(CAP_SURF_UPLOAD);
     if (co) {
         co->target = s->addr;
@@ -1179,6 +1196,7 @@ static DkImage* tex_get(u32 paddr, u32 fmt, u32 w, u32 h) {
     if (hit && hit->checked_frame == g_frame) return &hit->img;
     u64 hs = hash_mem(g_mem + v, size);
     if (hit && hit->hash == hs) { hit->checked_frame = g_frame; return &hit->img; }
+    if (hit) wait_before_overwrite();   // 0.5.1l: new pixels into an image earlier draws may still sample
     if (!hit) {
         if (!free_t) {   // table full: start the texture cache over
             flush(1);
@@ -1227,6 +1245,7 @@ static void lut_update(void) {
     dkImageViewDefaults(&iv, &g_lut_img);
     DkCopyBuf cb = {g_dyn_gpu + off, 0, 0};
     DkImageRect r = {0, 0, 0, 256, 24, 1};
+    wait_before_overwrite();   // 0.5.1l: the light tables are one image, written over each change
     CapOp* co = cap_begin(CAP_LUT_UPLOAD);
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &iv, &r, 0);
     cap_end(co);

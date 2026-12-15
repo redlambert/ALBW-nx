@@ -17,14 +17,16 @@ int g_gpu_test_mode;   // switch-test10: 0 off, 1 skip draws, 2 flat pixels (thi
                        // 0.5.1j: 4 trace 2 s, 5 A/B bindings (started when the menu closes). 0.5.1k: 3
                        // (capture 1 s) is off the row: in run011 its GPU steps put the GPU queue in an error
                        // state and deko3d stopped the game (2359-0001); the trace and A/B ran fine
-#define GPU_TEST_N 5
-static const int k_gpu_test_modes[GPU_TEST_N] = {0, 1, 2, 4, 5};   // the row's choices, as dkr_set_gpu_test numbers them
+// 0.5.1l: 6 "No upload waits" (dk_pica.c wait_before_overwrite off, to see the flicker it stops)
+#define GPU_TEST_N 6
+static const int k_gpu_test_modes[GPU_TEST_N] = {0, 1, 2, 4, 5, 6};   // the row's choices, as dkr_set_gpu_test numbers them
 static const char* gpu_test_name(int m) {
     switch (m) {
     case 1: return "Skip draws";
     case 2: return "Flat pixels";
     case 4: return "Trace 2 s";
     case 5: return "A/B bindings";
+    case 6: return "No upload waits";
     }
     return "Off";
 }

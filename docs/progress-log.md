@@ -2,6 +2,25 @@
 
 Newest first.
 
+## 2026-12-14: 0.5.1l, a wait before images are written over (run012)
+
+- run012 (0.5.1k, Shared by default, overclock still on: CPU 1581, GPU 460): the title screen's UI
+  flickered at once. Speed held 59.6 to 60.0 (run011's slow spots no longer slow). Draw state Check
+  found 0 differences; no draws left out; 10368 shared waits per 5 s
+- Ruled out by reading deko3d 0.5.0: stale descriptor cache lines. dkQueueFlush runs
+  postSubmitFlush, which invalidates the image, shader, descriptor and L2 caches for the next work,
+  and flush_body calls it on every submit; the descriptor memory is CPU uncached
+- Found: tex_get writes a texture's new pixels over the same image in place when the game changes
+  them (hash differs), with no wait first; lut_update writes over the one light table image (34
+  times a picture in run011); surf_upload writes a render target from the CPU. The barrier after
+  them (g_tex_written) only makes later draws wait; draws recorded before the copy, which should
+  see the old pixels, could still be unexecuted while the copy ran. Per draw hid it (binding a set
+  waits for the draw before, so the GPU never got far behind), and the Translated draw state (kept
+  bindings, more overlap) showed it: the same pattern as the original text flicker
+- 0.5.1l: wait_before_overwrite, a full barrier before each of those three copies when anything was
+  recorded since the last one. GPU test row: "No upload waits" turns it off for the session, to see
+  the flicker come back. Receipt: the shared bindings line counts these waits
+
 ## 2026-12-12: 0.5.1k, Shared texture bindings by default (run011)
 
 - run011 (0.5.1j; the outside overclock left the GPU at stock 307 MHz for most of it, CPU 1581):

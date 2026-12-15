@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-12 (0.5.1k).
+on 2026-12-14 (0.5.1l).
 
 ## What this is
 
@@ -157,18 +157,19 @@ large-picture switching, Draw state Check by default). run010 on 0.5.1i: flicker
 0.5.1j (uploaded, run011): GPU measuring tools on the GPU test row (Trace 2 s, A/B bindings) and a
 receipt line per render target. Its Capture 1 s crashed the game (see the progress log).
 
-0.5.1k (to be uploaded): Texture bindings Shared by default (run011: 59.9 against 39 at stock GPU
-clock at a slow spot), Capture off the GPU test row.
+0.5.1k (uploaded, run012): Texture bindings Shared by default (run011: 59.9 against 39 at stock
+GPU clock at a slow spot), Capture off the GPU test row. run012: UI flicker at the title screen.
+
+0.5.1l (to be uploaded): a full barrier before textures, the light tables and CPU render target
+uploads are written over in place (see the progress log); "No upload waits" on the GPU test row.
 
 ## Next step
 
-Alec's 0.5.1k session at stock clocks: normal play through the spots that dipped, and several
-NPC conversations (text boxes) with Shared on, watching for any flicker. Read: the speed lines and
-"per draw" lines (texture bindings shared), hitches, and anything he saw. If text flickers with
-Shared, open problem 2 is back: start from the theory there (descriptor cache lines over slots
-written later) and the shared set's barriers. If it holds, next is speed at stock clocks in the
-remaining spots and Screen buffers 3. Never offer the Capture again without first finding which of
-its GPU steps broke the queue.
+Alec's 0.5.1l session: the title screen (flicker gone?), then GPU test "No upload waits" there (does
+it come back?) and back to Off; then NPC text boxes, the old slow spots, at stock clocks if he
+turns the outside overclock off. If the flicker stays with the waits on, the cause is elsewhere:
+compare against Per draw and look at writes into images not covered (kernels skip their barrier
+when g_clean). If it holds, next is speed at stock clocks and Screen buffers 3.
 
 ## Touch menus: what other ports do (researched Dec 2026)
 
