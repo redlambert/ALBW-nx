@@ -21,7 +21,7 @@ import time
 import zipfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'shaders'))
-from romfs import RomFS, walk  # noqa: E402
+from romfs import RomFS, sarc  # noqa: E402
 
 
 # ---------------------------------------------------------------------------------------------
@@ -295,6 +295,67 @@ def lz1x(data):
     return bytes(out[:size])
 
 
+def yaz0_fast(data):
+    """Yaz0 decompression, same output as romfs.yaz0 but copies runs as slices (much faster)."""
+    size = struct.unpack_from('>I', data, 4)[0]
+    out = bytearray(size)
+    s, d, n = 16, 0, len(data)
+    while d < size and s < n:
+        code = data[s]
+        s += 1
+        if code == 0xFF and d + 8 <= size and s + 8 <= n:
+            out[d:d + 8] = data[s:s + 8]
+            d += 8
+            s += 8
+            continue
+        for bit in range(8):
+            if d >= size or s >= n:
+                break
+            if code & (0x80 >> bit):
+                out[d] = data[s]
+                d += 1
+                s += 1
+                continue
+            b1, b2 = data[s], data[s + 1]
+            s += 2
+            dist = ((b1 & 0x0F) << 8 | b2) + 1
+            ln = b1 >> 4
+            if ln == 0:
+                ln = data[s] + 0x12
+                s += 1
+            else:
+                ln += 2
+            ln = min(ln, size - d)
+            src = d - dist
+            if dist >= ln:
+                out[d:d + ln] = out[src:src + ln]
+            else:
+                chunk = bytes(out[src:d])
+                out[d:d + ln] = (chunk * (ln // dist + 1))[:ln]
+            d += ln
+    return bytes(out)
+
+
+def walk_fast(blob, name, depth=0):
+    """Yields (path, bytes) for a file and everything nested in it (Yaz0, SARC)."""
+    if blob[:4] == b'Yaz0':
+        blob = yaz0_fast(blob)
+    yield name, blob
+    if blob[:4] == b'SARC' and depth < 4:
+        for n, b in sarc(blob):
+            yield from walk_fast(b, name + '/' + n, depth + 1)
+
+
+# Path words that make a file more likely to hold the UI fonts; those files are scanned first.
+LIKELY = ('font', 'layout', 'lyt', 'ui', 'common', 'resident', 'system', 'boot', 'menu', 'msg',
+          'message', 'title', 'archive')
+
+
+def likelihood(entry):
+    name = entry[0].lower()
+    return (-sum(w in name for w in LIKELY), entry[2])
+
+
 def fonts_in(blob):
     """(offset, bytes) of each CFNT inside a blob."""
     found = []
@@ -347,36 +408,40 @@ def main():
     for hsh, (w, h, f, n) in targets.items():
         print('  %016X  %dx%d %s  (%s)' % (hsh, w, h, FORMAT_NAMES.get(f, f), n))
 
-    def is_fonty(name):
-        return 'font' in name.lower() or name.lower().endswith(('.bcfnt', '.bffnt'))
+    dirs = {}
+    for e in rom.files:
+        top = e[0].split('/')[1] if e[0].count('/') > 1 else '(root)'
+        dirs[top] = dirs.get(top, 0) + 1
+    print('romfs: %d files; top folders: %s' % (len(rom.files), ', '.join(
+        '%s (%d)' % kv for kv in sorted(dirs.items()))))
 
-    fonty = [e for e in rom.files if is_fonty(e[0])]
-    print('romfs: %d files, %d with "font" in the name' % (len(rom.files), len(fonty)))
-
+    order = sorted(rom.files, key=likelihood)
     results = []
-
-    def scan(entries, label):
-        t0 = time.time()
-        for i, e in enumerate(entries):
-            if label == 'full' and i % 200 == 0:
-                print('  full scan %d/%d (%ds)' % (i, len(entries), time.time() - t0), flush=True)
-            blob = rom.read(e)
-            if e[0].lower().endswith('.lz'):
-                blob = lz1x(blob) or blob
-            for path, b in walk(blob, e[0]):
-                for off, font in fonts_in(b):
-                    for k, w, h, fmt, raw in font_sheets(font):
-                        results.append((path, off, k, w, h, fmt, raw))
-
-    scan(fonty, 'names')
-    if not results:
-        print('no fonts in files named "font"; scanning every file (this can take a while)')
-        scan(rom.files, 'full')
+    matched = set()
+    t0 = time.time()
+    for i, e in enumerate(order):
+        if i % 25 == 0:
+            print('  scanning %d/%d (%ds) %s' % (i, len(order), time.time() - t0, e[0]), flush=True)
+        blob = rom.read(e)
+        if e[0].lower().endswith('.lz'):
+            blob = lz1x(blob) or blob
+        for path, b in walk_fast(blob, e[0]):
+            for off, font in fonts_in(b):
+                for k, w, h, fmt, raw in font_sheets(font):
+                    results.append((path, off, k, w, h, fmt, raw))
+                    if fmt in FORMATS and not fmt & 0x8000:
+                        old = cityhash64(decode_linear(raw, w, h, fmt))
+                        new = cityhash64(raw)
+                        if old in targets or new in targets:
+                            matched.add(old if old in targets else new)
+                            print('  found a match in %s' % path, flush=True)
+        # The font sheet is the one target a CFNT can hold; stop once it is matched.
+        if any(targets[h][2] == 11 for h in matched) or matched == set(targets):
+            print('  stopping early: font sheet matched')
+            break
 
     if not results:
         print('\nRESULT: no CFNT font found anywhere. Paste this whole output back to Claude.')
-        for e in fonty[:40]:
-            print('  %s  %d bytes  starts %s' % (e[0], e[2], rom.read(e)[:8].hex()))
         sys.exit(2)
 
     print('\n%d font sheets found' % len(results))
