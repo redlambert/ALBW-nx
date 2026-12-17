@@ -1150,13 +1150,14 @@ static void decode_texture(const u8* src, u32 fmt, u32 w, u32 h, u8* dst) {
 // Pack textures are uploaded once at boot into their own memory (dkr_texpack_load) and stay there.
 // A texture is matched when its pixels are (re)loaded, so the hash is computed only when it changes,
 // and only for textures whose size and format some pack texture has.
-#define HD_MAX_SCALE 4                 // at most 4x the original size (2048 x 4096 for the font)
-#define HD_MEM_LIMIT (256u << 20)      // graphics memory the packs may use; textures past it are skipped
+// Pack textures are BC3 (one byte a pixel) and at most settings.ini hdtex_scale times the original
+// size (3 by default: 1536 x 3072 for the font).
+#define HD_MEM_LIMIT (512u << 20)      // graphics memory the packs may use; textures past it are skipped
 static DkMemBlock g_hd_mem;
 static DkImage* g_hd_img;
 static u8* g_hd_ok;
 static int g_hd_n;
-static unsigned g_hd_matches;
+static unsigned g_hd_used;
 #define TEX_OUT(t) ((t)->hd ? (t)->hd : &(t)->img)
 
 static DkImage* hd_lookup(u32 v, u32 fmt, u32 w, u32 h, int vram) {
@@ -1164,12 +1165,13 @@ static DkImage* hd_lookup(u32 v, u32 fmt, u32 w, u32 h, int vram) {
     if (vram) sync_range(v, w * h * k_tex_bits[fmt] / 8);   // the GPU's copy of VRAM, if newer
     int i = texpack_match(g_mem + v, fmt, w, h);
     if (i < 0 || !g_hd_ok[i]) return 0;
-    if (!g_hd_matches++) msr_receipt("texpack: first HD texture in use (%ux%u, format %u)", w, h, fmt);
+    if (texpack_first_use(i)) msr_receipt("texpack: using %s (%u of %d pack textures used so far)", texpack_name(i), ++g_hd_used, g_hd_n);
     return &g_hd_img[i];
 }
 
-void dkr_texpack_load(const char* dir) {
-    int n = texpack_scan(dir, HD_MAX_SCALE);
+void dkr_texpack_load(const char* dir, int scale) {
+    if (scale < 1 || scale > 8) scale = 3;
+    int n = texpack_scan(dir, scale);
     if (n <= 0) return;
     g_hd_img = calloc(n, sizeof(DkImage));
     g_hd_ok = calloc(n, 1);
@@ -1182,7 +1184,7 @@ void dkr_texpack_load(const char* dir) {
         texpack_size(i, &w, &h);
         DkImageLayoutMaker lm;
         dkImageLayoutMakerDefaults(&lm, g_dev);
-        lm.format = DkImageFormat_RGBA8_Unorm;
+        lm.format = DkImageFormat_RGBA_BC3;
         lm.dimensions[0] = w;
         lm.dimensions[1] = h;
         dkImageLayoutInitialize(&lay[i], &lm);
@@ -1194,7 +1196,7 @@ void dkr_texpack_load(const char* dir) {
         }
         g_hd_ok[i] = 1;
         total = at + sz;
-        if ((u64)w * h * 4 > biggest) biggest = (u64)w * h * 4;
+        if (texpack_bytes(i) > biggest) biggest = texpack_bytes(i);
     }
     if (!total) { free(lay); return; }
     DkMemBlockMaker mm;
@@ -1231,7 +1233,7 @@ void dkr_texpack_load(const char* dir) {
         pos += dkImageLayoutGetSize(&lay[i]);
         u8* px = texpack_pixels(i);
         if (!px) { g_hd_ok[i] = 0; continue; }
-        memcpy(dkMemBlockGetCpuAddr(staging), px, (size_t)w * h * 4);
+        memcpy(dkMemBlockGetCpuAddr(staging), px, texpack_bytes(i));
         free(px);
         dkCmdBufClear(cmd);
         dkCmdBufAddMemory(cmd, cmdmem, 0, 0x10000);

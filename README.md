@@ -70,11 +70,14 @@ Texture packs made for Citra, Lime3DS or Azahar (folders of `tex1_WxH_HASH_FMT.p
 here. Put a pack's folder anywhere inside `sdmc:/switch/albw-nx/textures/`, for example
 `sdmc:/switch/albw-nx/textures/hd-font/`, with its `pack.json` if it has one.
 
-- The first start after adding or changing a pack prepares it (a few seconds per large image) and
-  saves the result in `textures/.cache/`. Later starts load it straight away. Deleting `.cache` is
-  always safe: it is made again
-- Each texture is shrunk to at most 4x the original size (a 512x1024 font becomes 2048x4096), which
-  is already sharper than the Switch screen can show and keeps graphics memory in check
+- The first start after adding or changing a pack prepares it and saves the result in
+  `textures/.cache/` (a large pack can take a minute, once). Later starts load it in a second or
+  two. Deleting `.cache` is always safe: it is made again
+- Each texture is shrunk to at most 3x the original size (a 512x1024 font becomes 1536x3072): the
+  handheld screen is 3x the 3DS's, so that is as sharp as it can show. `hdtex_scale=3` in
+  `settings.ini` changes it (1 to 8; add the line if it is not there yet); the textures are
+  prepared again after a change
+- Textures are stored compressed (BC3, the Switch GPU's own format), a quarter of the memory
 - Textures are matched exactly as Citra matches them. A pack made for another region's copy of the
   game can name different textures; those are simply not used
 - The log (`switchlogs/runNNN`) lists what was prepared, loaded and first used, under `texpack:`

@@ -6,9 +6,11 @@
 // with no pack.json) or "new" (of the raw bytes, packs whose pack.json sets "use_new_hash": true).
 //
 // Packs go anywhere under sdmc:/switch/albw-nx/textures/. Each PNG is converted once (on the first
-// start after it appears or changes) into textures/.cache/: flipped to the renderer's row order and
-// shrunk to at most TEXPACK_MAX_SCALE times the original size, so a large pack costs neither boot
-// time (PNG decoding) nor graphics memory beyond what the Switch screen can show.
+// start after it appears or changes) into textures/.cache/: flipped to the renderer's row order,
+// shrunk to at most max_scale times the original size (settings.ini hdtex_scale, 3 by default: the
+// handheld screen is 3x the 3DS's) and compressed to BC3, the Switch GPU's own format (a quarter of
+// the memory). So a large pack costs neither boot time (PNG decoding) nor graphics memory beyond
+// what the Switch screen can show.
 //
 // Hashing matches Citra/Azahar (checked against their code on every format): see texpack_citra_linear.
 // CityHash64 is Google's (MIT). The ETC1 decoder here is written from the ETC1 specification; on
@@ -33,6 +35,8 @@ static uint64_t armTicksToNs(uint64_t t) { return t; }
 #define STBI_NO_LINEAR
 #define STBI_NO_HDR
 #include "../../third_party/stb_image.h"
+#define STB_DXT_IMPLEMENTATION
+#include "../../third_party/stb_dxt.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -281,7 +285,8 @@ typedef struct {
     u64 hash;
     u16 w, h;           // the original texture
     u8 fmt, newhash;
-    u32 tw, th;         // as uploaded
+    u32 tw, th;         // as uploaded (multiples of 4)
+    u8 used;
     char cache[300];
 } Entry;
 
@@ -351,9 +356,10 @@ void texpack_size(int i, uint32_t* w, uint32_t* h) {
     *h = g_e[i].th;
 }
 
-// The cache file: a 32-byte header, then tw * th RGBA8 pixels, rows from the bottom.
+// The cache file: a 32-byte header, then the texture as BC3 blocks (16 bytes per 4x4 pixels), block
+// rows from the bottom.
 typedef struct {
-    char magic[4];      // "ATX1"
+    char magic[4];      // "ATX2"
     u32 tw, th;
     u32 png_size, png_mtime;
     u32 max_scale;
@@ -361,11 +367,27 @@ typedef struct {
     u32 reserved;
 } CacheHeader;
 
+size_t texpack_bytes(int i) {
+    return (size_t)g_e[i].tw * g_e[i].th;   // BC3: one byte a pixel
+}
+
+const char* texpack_name(int i) {
+    static char buf[64];
+    snprintf(buf, sizeof buf, "%016llX (%ux%u, format %u)", (unsigned long long)g_e[i].hash, g_e[i].w, g_e[i].h, g_e[i].fmt);
+    return buf;
+}
+
+int texpack_first_use(int i) {
+    if (g_e[i].used) return 0;
+    g_e[i].used = 1;
+    return 1;
+}
+
 uint8_t* texpack_pixels(int i) {
     FILE* f = fopen(g_e[i].cache, "rb");
     if (!f) return 0;
     CacheHeader hd;
-    size_t n = (size_t)g_e[i].tw * g_e[i].th * 4;
+    size_t n = texpack_bytes(i);
     u8* px = malloc(n);
     int ok = px && fread(&hd, sizeof hd, 1, f) == 1 && fread(px, 1, n, f) == n;
     fclose(f);
@@ -449,7 +471,7 @@ static int shrink(const u8* in, u32 iw, u32 ih, u8* out, u32 ow, u32 oh) {
 static int prepare(Entry* e, const char* png, int max_scale, int flip) {
     struct stat st;
     if (stat(png, &st) != 0) return 0;
-    CacheHeader want = {{'A', 'T', 'X', '1'}, 0, 0, (u32)st.st_size, (u32)st.st_mtime, (u32)max_scale, (u32)flip, 0};
+    CacheHeader want = {{'A', 'T', 'X', '2'}, 0, 0, (u32)st.st_size, (u32)st.st_mtime, (u32)max_scale, (u32)flip, 0};
     FILE* f = fopen(e->cache, "rb");
     if (f) {
         CacheHeader hd;
@@ -473,9 +495,11 @@ static int prepare(Entry* e, const char* png, int max_scale, int flip) {
     double lim_w = (double)e->w * max_scale / pw, lim_h = (double)e->h * max_scale / ph;
     if (lim_w < s) s = lim_w;
     if (lim_h < s) s = lim_h;
-    u32 tw = (u32)(pw * s + 0.5), th = (u32)(ph * s + 0.5);
-    if (!tw) tw = 1;
-    if (!th) th = 1;
+    // BC3 works on 4x4 blocks: the size is rounded to a multiple of 4 (a fraction of a pixel's
+    // stretch, invisible: textures are sampled by position across the whole image)
+    u32 tw = ((u32)(pw * s + 2.0) / 4) * 4, th = ((u32)(ph * s + 2.0) / 4) * 4;
+    if (tw < 4) tw = 4;
+    if (th < 4) th = 4;
     u8* px = img;
     if (tw != (u32)pw || th != (u32)ph) {
         px = malloc((size_t)tw * th * 4);
@@ -489,19 +513,30 @@ static int prepare(Entry* e, const char* png, int max_scale, int flip) {
         img = 0;
     }
     // Citra keeps a pack PNG upright (flip_png_files, the default): its top row is the texture's
-    // first data row, which the renderer keeps last (row 0 = t 0). So the rows are written reversed.
-    f = fopen(e->cache, "wb");
+    // first data row, which the renderer keeps last (row 0 = t 0). So the rows are taken reversed.
+    u8* bc = malloc((size_t)tw * th);
     int ok = 0;
-    if (f) {
-        want.tw = tw;
-        want.th = th;
-        ok = fwrite(&want, sizeof want, 1, f) == 1;
-        for (u32 y = 0; ok && y < th; y++) {
-            const u8* r = px + (size_t)(flip ? th - 1 - y : y) * tw * 4;
-            ok = fwrite(r, 1, (size_t)tw * 4, f) == (size_t)tw * 4;
+    if (bc) {
+        u8 blk[64];
+        u8* o = bc;
+        for (u32 by = 0; by < th; by += 4)
+            for (u32 bx = 0; bx < tw; bx += 4, o += 16) {
+                for (u32 r = 0; r < 4; r++) {
+                    u32 y = by + r;
+                    const u8* row = px + (size_t)(flip ? th - 1 - y : y) * tw * 4;
+                    memcpy(blk + r * 16, row + bx * 4, 16);
+                }
+                stb_compress_dxt_block(o, blk, 1, STB_DXT_HIGHQUAL);
+            }
+        f = fopen(e->cache, "wb");
+        if (f) {
+            want.tw = tw;
+            want.th = th;
+            ok = fwrite(&want, sizeof want, 1, f) == 1 && fwrite(bc, 1, (size_t)tw * th, f) == (size_t)tw * th;
+            fclose(f);
+            if (!ok) remove(e->cache);
         }
-        fclose(f);
-        if (!ok) remove(e->cache);
+        free(bc);
     }
     if (img) stbi_image_free(img);
     else free(px);

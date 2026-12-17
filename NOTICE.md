@@ -9,6 +9,7 @@ albw-nx.nro is built with these, each under its own license:
 | [uam](https://github.com/devkitPro/uam) (devkitPro), commit 5a5afc2 | compiling missing shaders on the Switch | zlib; its parts imported from Mesa are MIT |
 | devkitA64's newlib and libstdc++ | C and C++ runtime | their own licenses, shipped with devkitPro |
 | [stb_image](https://github.com/nothings/stb) (Sean Barrett), commit 2186693 | reading texture pack PNGs (runtime/third_party/stb_image.h) | public domain or MIT |
+| [stb_dxt](https://github.com/nothings/stb) (Fabian Giesen, Sean Barrett), commit 2186693 | compressing texture pack images to BC3 (runtime/third_party/stb_dxt.h) | public domain or MIT |
 | [CityHash](https://github.com/google/cityhash) (Google) | texture pack hashes, as Citra computes them (runtime/gpu/dk/texpack.c, rewritten in C) | MIT |
 
 Read as reference while writing our own code (no code copied):

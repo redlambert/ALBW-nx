@@ -1135,8 +1135,8 @@ int main(int argc, char** argv) {
     display_init();
     if (!cpu_render) {
         dkr_init(g_dev, g_queue, &g_qlock);
-        void dkr_texpack_load(const char* dir);
-        dkr_texpack_load(DIR "/textures");   // HD texture packs in Citra's format (gpu/dk/texpack.c)
+        void dkr_texpack_load(const char* dir, int scale);
+        dkr_texpack_load(DIR "/textures", g_set.hdtex_scale);   // HD texture packs in Citra's format (gpu/dk/texpack.c)
         void dkr_load_pack(const u8* data, size_t size, const char* new_path, const char* fs_new_path);
         char vs_new[300], fs_new[300];
         snprintf(vs_new, sizeof vs_new, "%s/vs_new.bin", g_run_dir);
