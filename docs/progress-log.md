@@ -2,6 +2,20 @@
 
 Newest first.
 
+## 2026-12-16: 0.5.1o, a hazard checker for the Shared flicker (run016, run017)
+
+- run017 (0.5.1n): Shared brought the title screen flicker back. While Shared was on the clear
+  wait fired 0 times (no clear in that scene), so 0.5.1n's fix was never reached. The waits for a
+  texture write before a draw fired (3,230) and the flicker came through anyway
+- Every copy, upload and VRAM job already has a wait before and after it, so the missing wait is
+  between ordinary draws. Instead of more menu tests, 0.5.1o adds a checker (hz_access) that
+  records each image's last read and write per stretch with no wait between and logs any clash:
+  read after write, write after read, write after write, a draw reading its own target. Images are
+  compared by memory, so aliased images count. Waits seen: full barriers and the GPU going idle;
+  descriptor set binds counted apart, so Per draw's hidden hazards show as "only a set bind between"
+- run017's 16.4 fps at 15 to 20 s was the port menu open with the game paused (game time moved
+  about 1.6 s in that window), not a slowdown
+
 ## 2026-12-16: 0.5.1n, a wait before clears (Alec's 0.5.1m tests)
 
 - Alec at the title screen with Texture bindings Shared, each GPU test choice about 10 s:

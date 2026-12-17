@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-16 (0.5.1n).
+on 2026-12-16 (0.5.1o).
 
 ## What this is
 
@@ -167,16 +167,22 @@ uploads are written over in place. It did not stop the Shared flicker.
 0.5.1m (uploaded): Per draw by default again; four Shared tests on the GPU test row. Alec's
 results: wait, both and rebind stopped the Shared flicker, new cache did not.
 
-0.5.1n (to be uploaded): a full barrier before clears (the one GPU write with no wait before it).
+0.5.1n (uploaded, run016, run017): a full barrier before clears. run017: Shared still flickered,
+and the clear wait fired 0 times while Shared was on, so the fix was never reached.
+
+0.5.1o (to be uploaded): the hazard checker (dk_pica.c, hz_access). It tracks every image's last
+read and write per stretch of GPU work with no wait between, and logs each new kind of hazard once
+("hazard N: ...") plus 5 s counts ("hazards (0.5.1o checker)"). It runs in both binding modes: in
+Per draw, the hazards Per draw hides show as "only a set bind between".
 
 ## Next step
 
-Alec's 0.5.1n session: Texture bindings Shared with GPU test Off at the title screen (flicker
-gone?), text boxes, the old slow spots (speed with Shared). If clean, make Shared the default. If
-it still flickers, the missing wait is elsewhere: "Shared: wait" stops it, so look for writes
-between draws (render target switches, draws into a target sampled by earlier draws) and time the
-remaining choices against the receipt's menu lines. Never make Shared the default again without the
-title screen and text boxes checked.
+Alec's 0.5.1o session: Texture bindings Shared at the title screen while it flickers, then one NPC
+text box. Read the "hazard N" lines: the ones marked "no wait between" under Shared are where the
+missing wait goes. Fix that, then strip the testing code (startup self-tests, hitch lines, layout
+dumps, the GPU test row's Shared tests, the checker) but keep Draw state Check, 0.5.1l's waits and
+0.5.1n's clear wait. Never make Shared the default without the title screen and text boxes
+checked. run017's 16 fps window at 15 to 20 s was the port menu open (game paused), not slowdown.
 
 ## Touch menus: what other ports do (researched Dec 2026)
 

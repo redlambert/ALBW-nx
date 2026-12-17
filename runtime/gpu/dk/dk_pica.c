@@ -55,7 +55,22 @@ static DkGpuAddr g_rb_gpu;
 static DkCmdBuf g_cmd;
 static DkShader g_vsh, g_fsh, g_test_vsh;
 static unsigned g_img_epoch;   // test14: moves whenever an image is set up (kept descriptors go)
-#define IMG_INIT(...) (g_img_epoch++, led_add(LED_IMG_INIT, 1), dkImageInitialize(__VA_ARGS__))
+// 0.5.1o: the hazard checker (see hz_access) learns each image's memory here
+static void hz_init(const DkImage* img, DkMemBlock mem, u32 off, u32 size);
+#define IMG_INIT(img, lay, mem, off) (g_img_epoch++, led_add(LED_IMG_INIT, 1), \
+    hz_init((img), (mem), (off), (u32)dkImageLayoutGetSize(lay)), dkImageInitialize((img), (lay), (mem), (off)))
+// 0.5.1o: the hazard checker sees every wait the renderer records. A full barrier or the GPU
+// going idle ends a stretch with no wait; binding a descriptor set is counted on its own, since
+// Shared binds its set once a list where Per draw binds one every draw (see hz_access).
+static void hz_barrier(DkCmdBuf c, DkBarrier m, uint32_t inv);
+static void hz_bind_set(DkCmdBuf c);
+static void hz_idle(void);
+enum { HZ_DRAW, HZ_CLEAR, HZ_COPY, HZ_JOB };
+static void hz_access(const DkImage* img, int write, int kind, u32 tgt, u32 dn, u64 key);
+static unsigned g_hz_draw_n;   // draws this frame
+#define dkCmdBufBarrier(c, m, i) hz_barrier((c), (m), (i))
+#define dkCmdBufBindImageDescriptorSet(c, a, n) (hz_bind_set(c), (dkCmdBufBindImageDescriptorSet)((c), (a), (n)))
+#define dkQueueWaitIdle(q) (hz_idle(), (dkQueueWaitIdle)(q))
 static void xc_clear(void);   // test14: kept structure translations go
 static volatile unsigned g_force_version;
 static unsigned g_fs_near;   // draws on a close match while their shader compiled (per report)
@@ -546,6 +561,8 @@ static void kernel_ex(int k, const u32 q[16], u32 n, const DkImage* src, const D
     ts_mark(TS_V_WAIT);
     gpu_barrier();   // what earlier draws and kernels wrote is visible
     ts_mark(ts_kind_of(k));
+    if (src) hz_access(src, 0, HZ_JOB, 0, 0, 0);   // 0.5.1o
+    if (dst) hz_access(dst, 1, HZ_JOB, 0, 0, 0);
     DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo) + 0x1000;   // after the draw uniforms
     dkCmdBufPushConstants(g_cmd, ubo, 64, 0, 64, q);
     DkBufExtents ub = {ubo, 64};
@@ -784,6 +801,7 @@ static void surf_upload(Surf* s) {
         co->w = (u16)s->w;
         co->h = (u16)s->h;
     }
+    hz_access(&s->img, 1, HZ_COPY, 0, 0, 0);   // 0.5.1o
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &v, &r, 0);
     cap_end(co);
     GPU_WORK();
@@ -809,6 +827,7 @@ static void surf_readback(Surf* s) {
         co->w = (u16)s->w;
         co->h = (u16)s->h;
     }
+    hz_access(&s->img, 0, HZ_COPY, 0, 0, 0);   // 0.5.1o
     dkCmdBufCopyImageToBuffer(g_cmd, &v, &r, &cb, 0);
     cap_end(co);
     GPU_WORK();
@@ -1231,6 +1250,7 @@ void dkr_texpack_load(const char* dir, int scale) {
         texpack_size(i, &w, &h);
         u64 al = dkImageLayoutGetAlignment(&lay[i]);
         pos = (pos + al - 1) & ~(al - 1);
+        hz_init(&g_hd_img[i], g_hd_mem, (u32)pos, (u32)dkImageLayoutGetSize(&lay[i]));   // 0.5.1o
         dkImageInitialize(&g_hd_img[i], &lay[i], g_hd_mem, (u32)pos);
         pos += dkImageLayoutGetSize(&lay[i]);
         u8* px = texpack_pixels(i);
@@ -1259,6 +1279,170 @@ void dkr_texpack_load(const char* dir, int scale) {
     g_hd_n = n;
     msr_receipt("texpack: %d HD textures uploaded (%u MB, %u ms)", loaded, (unsigned)(total >> 20),
                 (unsigned)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
+}
+
+// ---- 0.5.1o: the hazard checker ------------------------------------------------------------------
+// Shared texture bindings flicker where Per draw does not, and a full wait before every draw stops
+// it (run015), yet every copy, upload and VRAM job here already waits before and after it runs, and
+// 0.5.1l's and 0.5.1n's waits changed nothing seen. So this checker records, for every image, which
+// operation last read it and last wrote it, and in which stretch of GPU work with no wait between
+// (a full barrier or the GPU going idle starts a new stretch). An operation that writes an image
+// an earlier operation of the same stretch still reads or writes, or reads one an earlier operation
+// of the same stretch wrote, is a hazard: nothing made the GPU finish the first before the second.
+// Images are compared by memory, so two images over the same bytes count as one. Draws into the
+// same render target are ordered by the GPU and are not hazards with each other. Each hazard is
+// also marked when a descriptor set was bound between the two (Per draw binds one every draw,
+// Shared once a list): those are the ones Per draw hides if binding a set waits. Each new kind of
+// hazard goes into the receipt once, in full; the 5 s report counts them all.
+static const char* const k_hz_kind[4] = {"draw", "clear", "copy", "VRAM job"};
+typedef struct {
+    const DkImage* img;
+    DkMemBlock mem;
+    u32 off, size;
+    unsigned rd_e, wr_e;     // the stretch of its last read and last write (0: none)
+    unsigned rd_b, wr_b;     // the set-bind count at them
+    u8 rd_kind, wr_kind;
+    u32 rd_tgt, wr_tgt;      // for draws: the render target's guest address
+    u32 rd_n, wr_n;          // the draw's number in its frame
+    u64 rd_key, wr_key;      // for draws: the pixel shader key
+    unsigned touch_e;        // in the touched list for this stretch
+} HzImg;
+#define HZ_TAB 4096
+static HzImg g_hz[HZ_TAB];
+static unsigned g_hz_e = 1, g_hz_b = 1;   // the stretch, the set binds
+static HzImg* g_hz_touched[512];
+static unsigned g_hz_touched_n, g_hz_full;   // g_hz_full: images not tracked, the list full (per report)
+static unsigned g_hz_cnt[2][4];           // per report: [no set bind, a set bind between][read after write, write after read, write after write, same draw]
+#define HZ_SIG_N 96
+static u64 g_hz_sig[HZ_SIG_N];
+static unsigned g_hz_sig_n, g_hz_sig_count[HZ_SIG_N];
+static HzImg* hz_find(const DkImage* img, int add) {
+    u32 h = (u32)(((uintptr_t)img >> 4) * 2654435761u) % HZ_TAB;
+    for (u32 k = 0; k < HZ_TAB; k++, h = (h + 1) % HZ_TAB) {
+        HzImg* e = &g_hz[h];
+        if (e->img == img) return e;
+        if (!e->img) {
+            if (!add) return 0;
+            memset(e, 0, sizeof *e);
+            e->img = img;
+            return e;
+        }
+    }
+    return 0;
+}
+static void hz_init(const DkImage* img, DkMemBlock mem, u32 off, u32 size) {
+    HzImg* e = hz_find(img, 1);
+    if (!e) return;
+    e->mem = mem; e->off = off; e->size = size;
+    e->rd_e = e->wr_e = 0;   // a new image: what was there before is the old image's
+}
+static void hz_new_stretch(void) {
+    g_hz_e++;
+    g_hz_touched_n = 0;
+}
+static void hz_barrier(DkCmdBuf c, DkBarrier m, uint32_t inv) {
+    if (c == g_cmd && m != DkBarrier_None) hz_new_stretch();
+    (dkCmdBufBarrier)(c, m, inv);
+}
+static void hz_bind_set(DkCmdBuf c) { if (c == g_cmd) g_hz_b++; }
+static void hz_idle(void) { hz_new_stretch(); }
+static void hz_name(const DkImage* img, char* out, size_t n) {
+    for (int k = 0; k < MAX_SURF; k++)
+        if (img == &g_surf[k].img) {
+            Surf* s = &g_surf[k];
+            snprintf(out, n, "%s target %08X %ux%u%s", s->depth ? "depth" : "render", s->addr, s->w, s->h, s->scaled ? " (scaled)" : "");
+            return;
+        }
+    for (int k = 0; k < MAX_TEX; k++)
+        if (img == &g_tex[k].img) {
+            Tex* t = &g_tex[k];
+            snprintf(out, n, "texture %08X %ux%u format %u%s", t->addr, t->w, t->h, t->fmt, in_vram(t->addr, 1) ? " (from VRAM)" : "");
+            return;
+        }
+    if (img == &g_lut_img) { snprintf(out, n, "light tables"); return; }
+    for (int k = 0; k < SHADOW_N; k++) {
+        if (img == &g_shadow[k].snap) { snprintf(out, n, "snapshot of a copy to %08X", g_shadow[k].dst); return; }
+        if (img == &g_shadow[k].tex) { snprintf(out, n, "scaled texture of a copy to %08X", g_shadow[k].dst); return; }
+    }
+    if (g_hd_img && img >= g_hd_img && img < g_hd_img + g_hd_n) { snprintf(out, n, "HD texture %s", texpack_name((int)(img - g_hd_img))); return; }
+    snprintf(out, n, "image %p", (const void*)img);
+}
+static void hz_op(int kind, u32 tgt, u32 dn, u64 key, char* out, size_t n) {
+    if (kind == HZ_DRAW) snprintf(out, n, "draw %u of the frame into %08X (pixel shader %016llX)", dn, tgt, (unsigned long long)key);
+    else snprintf(out, n, "%s", k_hz_kind[kind]);
+}
+// One access: write 0 a read, 1 a write. dn and key describe a draw (kind HZ_DRAW).
+static void hz_access(const DkImage* img, int write, int kind, u32 tgt, u32 dn, u64 key) {
+    if (!img) return;
+    HzImg* me = hz_find(img, 1);
+    if (!me) return;
+    if (me->touch_e != g_hz_e) {
+        if (g_hz_touched_n < 512) { me->touch_e = g_hz_e; g_hz_touched[g_hz_touched_n++] = me; }
+        else g_hz_full++;
+    }
+    for (unsigned t = 0; t < g_hz_touched_n; t++) {
+        HzImg* o = g_hz_touched[t];
+        if (o != me && (!o->mem || o->mem != me->mem || o->off >= me->off + me->size || me->off >= o->off + o->size)) continue;
+        int type = -1, okind = 0, bound = 0;
+        u32 otgt = 0, odn = 0;
+        u64 okey = 0;
+        if (o->wr_e == g_hz_e) {   // written earlier in this stretch
+            int same_draw = kind == HZ_DRAW && o->wr_kind == HZ_DRAW && o->wr_n == dn && o->wr_tgt == tgt;
+            int ordered = write && (kind == HZ_DRAW || kind == HZ_CLEAR) && (o->wr_kind == HZ_DRAW || o->wr_kind == HZ_CLEAR) && o == me;
+            if (same_draw && !write) type = 3;
+            else if (!same_draw && !ordered) type = write ? 2 : 0;
+            if (type >= 0) { okind = o->wr_kind; otgt = o->wr_tgt; odn = o->wr_n; okey = o->wr_key; bound = o->wr_b != g_hz_b; }
+        }
+        if (type < 0 && write && o->rd_e == g_hz_e) {   // read earlier in this stretch
+            int same_draw = kind == HZ_DRAW && o->rd_kind == HZ_DRAW && o->rd_n == dn && o->rd_tgt == tgt;
+            type = same_draw ? 3 : 1;
+            okind = o->rd_kind; otgt = o->rd_tgt; odn = o->rd_n; okey = o->rd_key; bound = o->rd_b != g_hz_b;
+        }
+        if (type < 0) continue;
+        g_hz_cnt[bound][type]++;
+        u64 sig;
+        {   // the signature: the two images, the hazard, both kinds, set bind or not, both shaders
+            struct { const void* a; const void* b; int t, k, ok, bd; u64 key, okey; } sg;
+            memset(&sg, 0, sizeof sg);
+            sg.a = img; sg.b = o->img; sg.t = type; sg.k = kind; sg.ok = okind; sg.bd = bound; sg.key = key; sg.okey = okey;
+            sig = hash_bytes(&sg, sizeof sg);
+        }
+        int found = -1;
+        for (unsigned s = 0; s < g_hz_sig_n; s++) if (g_hz_sig[s] == sig) { found = (int)s; break; }
+        if (found >= 0) { g_hz_sig_count[found]++; continue; }
+        if (g_hz_sig_n >= HZ_SIG_N) continue;
+        g_hz_sig[g_hz_sig_n] = sig;
+        g_hz_sig_count[g_hz_sig_n] = 1;
+        g_hz_sig_n++;
+        static const char* const tn[4] = {"read after a write", "write after a read", "write after a write", "read and written by one draw"};
+        char a[96], b[96], opa[128], opb[128];
+        hz_name(img, a, sizeof a);
+        hz_name(o->img, b, sizeof b);
+        hz_op(kind, tgt, dn, key, opa, sizeof opa);
+        hz_op(okind, otgt, odn, okey, opb, sizeof opb);
+        msr_receipt("hazard %u: %s, %s: %s %s %s; earlier, %s %s %s (frame %u)",
+                    g_hz_sig_n, tn[type], bound ? "only a descriptor set bind between" : "no wait between",
+                    opa, write ? "writes" : "reads", a, opb, type == 0 || type == 2 ? "wrote" : "read", b,
+                    g_frame);
+    }
+    if (write) { me->wr_e = g_hz_e; me->wr_b = g_hz_b; me->wr_kind = (u8)kind; me->wr_tgt = tgt; me->wr_n = dn; me->wr_key = key; }
+    else { me->rd_e = g_hz_e; me->rd_b = g_hz_b; me->rd_kind = (u8)kind; me->rd_tgt = tgt; me->rd_n = dn; me->rd_key = key; }
+}
+// the 5 s report (main_nx.c)
+void dkr_hz_report(void) {
+    unsigned (*c)[4] = g_hz_cnt;
+    msr_receipt("  hazards (0.5.1o checker): no wait between: %u read after write, %u write after read, %u write after write, %u in one draw; only a set bind between: %u, %u, %u, %u; %u kinds seen so far; %u accesses not compared (list full)",
+                c[0][0], c[0][1], c[0][2], c[0][3], c[1][0], c[1][1], c[1][2], c[1][3], g_hz_sig_n, g_hz_full);
+    g_hz_full = 0;
+    memset(g_hz_cnt, 0, sizeof g_hz_cnt);
+    if (g_hz_sig_n) {
+        char line[512];
+        int p = snprintf(line, sizeof line, "  hazard kinds this period (kind: times):");
+        int any = 0;
+        for (unsigned s = 0; s < g_hz_sig_n && p < (int)sizeof line - 16; s++)
+            if (g_hz_sig_count[s]) { p += snprintf(line + p, sizeof line - p, " %u: %u", s + 1, g_hz_sig_count[s]); g_hz_sig_count[s] = 0; any = 1; }
+        if (any) msr_receipt("%s", line);
+    }
 }
 
 static void tex_create(Tex* t, u32 w, u32 h) {
@@ -1357,6 +1541,7 @@ static DkImage* tex_get(u32 paddr, u32 fmt, u32 w, u32 h) {
         co->h = (u16)h;
         co->n = fmt;
     }
+    hz_access(&hit->img, 1, HZ_COPY, 0, 0, 0);   // 0.5.1o
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &iv, &r, 0);
     cap_end(co);
     GPU_WORK();
@@ -1377,6 +1562,7 @@ static void lut_update(void) {
     DkImageRect r = {0, 0, 0, 256, 24, 1};
     wait_before_overwrite();   // 0.5.1l: the light tables are one image, written over each change
     CapOp* co = cap_begin(CAP_LUT_UPLOAD);
+    hz_access(&g_lut_img, 1, HZ_COPY, 0, 0, 0);   // 0.5.1o
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &iv, &r, 0);
     cap_end(co);
     GPU_WORK();
@@ -2318,6 +2504,8 @@ static int dk_draw(int indexed) {
             cc->h = (u16)cs->sh;
             cc->scaled = (u8)cs->scaled;
         }
+        if (cs->clear_pending) hz_access(&cs->img, 1, HZ_CLEAR, cs->addr, 0, 0);   // 0.5.1o
+        if (ds && ds->clear_pending) hz_access(&ds->img, 1, HZ_CLEAR, cs->addr, 0, 0);
         DkScissor full = {0, 0, cs->sw, cs->sh};
         dkCmdBufSetScissors(g_cmd, 0, &full, 1);
         DkColorWriteState all;
@@ -2554,6 +2742,14 @@ static int dk_draw(int indexed) {
         co->zn = zo;
         co->zf = zo - zs;
         co->state = cap_state;
+    }
+    if (g_gpu_test != 1) {   // 0.5.1o: the hazard checker, reads first (a draw reading its own target shows as one)
+        u32 dn = ++g_hz_draw_n;
+        u64 fk = pica_fs_key();
+        for (int u = 0; u < 3; u++) if (tex[u] && ((r[0x80] >> u) & 1)) hz_access(tex[u], 0, HZ_DRAW, cs->addr, dn, fk);
+        if (lit) hz_access(&g_lut_img, 0, HZ_DRAW, cs->addr, dn, fk);
+        if (r[0x113] && ((r[0x107] >> 8) & 0xF)) hz_access(&cs->img, 1, HZ_DRAW, cs->addr, dn, fk);
+        if (ds) hz_access(&ds->img, 1, HZ_DRAW, cs->addr, dn, fk);
     }
     if (g_gpu_test == 1) {}   // GPU test: everything but the draw itself
     else if (indexed) {
@@ -3024,7 +3220,7 @@ int dkr_record_screen(DkCmdBuf cmd, int screen, u32 addr, u32 stride, u32 format
 
 void dkr_vram_stats(unsigned* out) { for (int k = 0; k < K_COUNT; k++) { out[k] = g_vram_ops[k]; g_vram_ops[k] = 0; } }
 
-void dkr_frame_end(void) { g_frame++; }
+void dkr_frame_end(void) { g_frame++; g_hz_draw_n = 0; }
 
 // ---- setup ------------------------------------------------------------------------------------------------
 

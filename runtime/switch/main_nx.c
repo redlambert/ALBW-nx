@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.5.1n"
+#define MSR_VERSION "0.5.1o"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -1252,6 +1252,8 @@ int main(int argc, char** argv) {
                         unsigned cw = dkr_clear_wait_stat();
                         msr_receipt("  shared bindings: %u waits for a texture or render target write before a draw; %u waits before an image was written over; %u waits before a clear; %u draws under a Shared test",
                                     tw, uw, cw, dkr_shared_test_stat());
+                        void dkr_hz_report(void);   // 0.5.1o
+                        dkr_hz_report();
                     }
                     {
                         void dkr_kept_stats(unsigned out[4]);
