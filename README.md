@@ -78,6 +78,8 @@ here. Put a pack's folder anywhere inside `sdmc:/switch/albw-nx/textures/`, for 
   `settings.ini` changes it (1 to 8; add the line if it is not there yet); the textures are
   prepared again after a change
 - Textures are stored compressed (BC3, the Switch GPU's own format), a quarter of the memory
+- **HD textures** in the port menu turns them off and on at once, mid-game (saved with the other
+  settings)
 - Textures are matched exactly as Citra matches them. A pack made for another region's copy of the
   game can name different textures; those are simply not used
 - The log (`switchlogs/runNNN`) lists what was prepared, loaded and first used, under `texpack:`

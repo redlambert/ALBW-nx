@@ -29,6 +29,7 @@ typedef struct {
     int minimap;       // test15: single screen, the bottom screen small in the top right corner during play
     int buffers;       // 0.5.1, from MSR-nx 0.8.7: Screen buffers, 0 two, 1 three (main_nx.c swap_make)
     int pause_mode;    // test15: the bottom screen page pauses the game's TaskMainGame: 0 off, 1 the task alone, 2 with everything under it (as the game's menus do)
+    int hdtex;         // HD texture packs: 1 on, 0 off (dk_pica.c dkr_set_hdtex; switches at once)
     int hdtex_scale;   // HD texture packs: at most this many times the original size (settings.ini only; dk_pica.c dkr_texpack_load)
     u64 bind[NBIND];   // Switch button (HidNpadButton_*) for A, B, X, Y, L, R, Start, Select
 } PortSettings;

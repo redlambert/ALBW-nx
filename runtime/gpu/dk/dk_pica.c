@@ -1158,7 +1158,9 @@ static DkImage* g_hd_img;
 static u8* g_hd_ok;
 static int g_hd_n;
 static unsigned g_hd_used;
-#define TEX_OUT(t) ((t)->hd ? (t)->hd : &(t)->img)
+static volatile int g_hd_on = 1;   // port menu "HD textures": off draws the originals (matches are kept, so on is instant)
+void dkr_set_hdtex(int on) { g_hd_on = on != 0; }
+#define TEX_OUT(t) ((t)->hd && g_hd_on ? (t)->hd : &(t)->img)
 
 static DkImage* hd_lookup(u32 v, u32 fmt, u32 w, u32 h, int vram) {
     if (!g_hd_n || !texpack_wants(w, h, fmt)) return 0;

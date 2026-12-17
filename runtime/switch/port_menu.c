@@ -10,6 +10,7 @@
 
 void dkr_set_sync_mode(int m);   // gpu/dk/dk_pica.c
 void dkr_set_pacing(int on);     // gpu/dk/dk_pica.c
+void dkr_set_hdtex(int on);      // gpu/dk/dk_pica.c
 void dkr_set_draw_opts(int shared_desc, int state_cache);   // gpu/dk/dk_pica.c
 void fp_set_enabled(int on);   // gpu/frame_plan.c
 void dkr_set_gpu_test(int m);   // gpu/dk/dk_pica.c
@@ -76,7 +77,7 @@ static const char* sw_name(u64 b) {
     return "(none)";
 }
 
-enum { ROW_LAYOUT, ROW_MINIMAP, ROW_PAUSE, ROW_SCALE, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_BUFFERS, ROW_DESC, ROW_STATE, ROW_SKIP, ROW_GPUTEST, ROW_COPIES, ROW_SCREENS, ROW_XLATE, ROW_REUSE, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
+enum { ROW_LAYOUT, ROW_MINIMAP, ROW_PAUSE, ROW_SCALE, ROW_HDTEX, ROW_GXT, ROW_CLOCK, ROW_GPU, ROW_FPS, ROW_SYNC, ROW_PACING, ROW_BUFFERS, ROW_DESC, ROW_STATE, ROW_SKIP, ROW_GPUTEST, ROW_COPIES, ROW_SCREENS, ROW_XLATE, ROW_REUSE, ROW_BIND0, ROW_RESET = ROW_BIND0 + NBIND, ROW_CLOSE, NROWS };
 static int g_reuse;   // 0.5.1b: Reuse test row (not saved)
 
 // ---- clocks -----------------------------------------------------------------------------------------
@@ -151,7 +152,7 @@ static void save(void) {
     // written in place: the SD card cannot rename over an existing file (learned on MPH-nx)
     FILE* f = fopen(g_path, "w");
     if (!f) return;
-    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw5=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate2=%d\nminimap=%d\npausemode=%d\nbuffers=%d\nhdtex_scale=%d\nlayout15=1\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate, g_set.minimap, g_set.pause_mode, g_set.buffers, g_set.hdtex_scale);
+    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw5=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate2=%d\nminimap=%d\npausemode=%d\nbuffers=%d\nhdtex=%d\nhdtex_scale=%d\nlayout15=1\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate, g_set.minimap, g_set.pause_mode, g_set.buffers, g_set.hdtex, g_set.hdtex_scale);
     for (int k = 0; k < NBIND; k++) fprintf(f, "bind%d=%llu\n", k, (unsigned long long)g_set.bind[k]);
     fclose(f);
 }
@@ -175,6 +176,7 @@ void port_menu_init(const char* settings_path) {
     // over). Check draws every draw from its full state, as Full does (Alec's tests: Full ends the
     // text flicker), and also compares the kept translation, logging what it would have got wrong
     g_set.xlate = 2;
+    g_set.hdtex = 1;
     g_set.hdtex_scale = 3;   // HD texture packs at most 3x the original: the handheld screen is 3x the 3DS's
     memcpy(g_set.bind, k_bind_default, sizeof g_set.bind);
     FILE* f = fopen(g_path, "r");
@@ -203,6 +205,7 @@ void port_menu_init(const char* settings_path) {
             else if (sscanf(line, "minimap=%d", &v) == 1) g_set.minimap = v != 0;
             else if (sscanf(line, "pausemode=%d", &v) == 1 && v >= 0 && v < 3) g_set.pause_mode = v;
             else if (sscanf(line, "hdtex_scale=%d", &v) == 1 && v >= 1 && v <= 8) g_set.hdtex_scale = v;
+            else if (sscanf(line, "hdtex=%d", &v) == 1) g_set.hdtex = v != 0;
             else if (sscanf(line, "layout15=%d", &v) == 1) layout15 = 1;
             else if (sscanf(line, "bind%d=%llu", &k, &b) == 2 && k >= 0 && k < NBIND) g_set.bind[k] = b;
         }
@@ -215,6 +218,8 @@ void port_menu_init(const char* settings_path) {
     g_set.fps60 = 1;   // ALBW runs at 60 on the 3DS: MSR-nx's 30 setting only slowed the screen loop here (switch-test6)
     dkr_set_pacing(g_set.pacing);
     msr_receipt("menu: frame pacing %s", g_set.pacing ? "on" : "off");
+    dkr_set_hdtex(g_set.hdtex);
+    msr_receipt("menu: HD textures %s", g_set.hdtex ? "on" : "off");
     dkr_set_draw_opts(!g_set.desc_per_draw, !g_set.state_every);
     msr_receipt("menu: texture bindings %s, state uploads %s", g_set.desc_per_draw ? "per draw" : "shared", g_set.state_every ? "every draw" : "on change");
     fp_set_enabled(!g_set.noskip);
@@ -264,10 +269,10 @@ static void draw(void) {
     fill(0, PANEL_H - 4, PANEL_W, 4, RGBA(230, 120, 30));
     text(24, 16, "albw-nx port menu", RGBA(255, 200, 120));
     int y = 56;
-    for (int r = 0; r < NROWS; r++, y += 21) {   // 29 rows since 0.5.1b (Screen buffers, Reuse test): 21 apart to fit
+    for (int r = 0; r < NROWS; r++, y += 20) {   // 30 rows since HD textures: 20 apart to fit above the help line
         if (r == ROW_BIND0 || r == ROW_RESET) y += 8;
         int sel = r == g_row;
-        if (sel) fill(12, y - 4, PANEL_W - 24, 21, RGBA(50, 70, 110));
+        if (sel) fill(12, y - 4, PANEL_W - 24, 20, RGBA(50, 70, 110));
         u32 c = sel ? RGBA(255, 255, 255) : RGBA(190, 200, 215);
         char v[64] = "";
         const char* label = "";
@@ -288,6 +293,7 @@ static void draw(void) {
         else if (r == ROW_GPUTEST) { label = "GPU test"; snprintf(v, sizeof v, "< %s >", gpu_test_name(g_gpu_test_mode)); }
         else if (r == ROW_SKIP) { label = "Skip unseen work"; snprintf(v, sizeof v, "< %s >", g_set.noskip ? "Off" : "On"); }
         else if (r == ROW_STATE) { label = "State uploads"; snprintf(v, sizeof v, "< %s >", g_set.state_every ? "Every draw" : "On change"); }
+        else if (r == ROW_HDTEX) { label = "HD textures"; snprintf(v, sizeof v, "< %s >", g_set.hdtex ? "On" : "Off"); }
         else if (r == ROW_SCALE) { static const char* sn[3] = {"1x (native)", "1.5x", "2x"}; label = "3D screen resolution"; snprintf(v, sizeof v, "< %s >", sn[g_set.scale]); }
         else if (r == ROW_XLATE) { static const char* m[3] = {"Translated", "Full", "Check"}; label = "Draw state"; snprintf(v, sizeof v, "< %s >", m[g_set.xlate]); }
         else if (r == ROW_SCREENS) { label = "Screens"; snprintf(v, sizeof v, "< %s >", g_set.screens_vram ? "Through VRAM" : "Direct"); }
@@ -414,6 +420,12 @@ u32 port_menu_input(u64 held) {
             g_set.scale = (g_set.scale + 3 + dx) % 3;
             dkr_set_scale(2 + g_set.scale);
             msr_receipt("menu: 3D screen resolution %s", g_set.scale == 0 ? "1x" : g_set.scale == 1 ? "1.5x" : "2x");
+            g_dirty = 1;
+        }
+        if ((dx || (down & HidNpadButton_A)) && g_row == ROW_HDTEX) {
+            g_set.hdtex = !g_set.hdtex;
+            dkr_set_hdtex(g_set.hdtex);
+            msr_receipt("menu: HD textures %s", g_set.hdtex ? "on" : "off");
             g_dirty = 1;
         }
         if ((dx || (down & HidNpadButton_A)) && g_row == ROW_PACING) {
