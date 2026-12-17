@@ -13,6 +13,7 @@ Usage:
   python tools/texhash_check.py <romfs.bin> <pack .zip or folder>
 
 Needs only Python 3. Reads game data; writes nothing."""
+import hashlib
 import os
 import re
 import struct
@@ -477,6 +478,47 @@ def bch_textures(blob):
         p += 8 + ((extra + 1) // 2) * 8
     return out
 
+def ctpk_textures(blob):
+    """(width, height, format, raw) for each texture in a CTPK texture package."""
+    if blob[:4] != b'CTPK':
+        return []
+    count = struct.unpack_from('<H', blob, 6)[0]
+    tex_off = struct.unpack_from('<I', blob, 8)[0]
+    out = []
+    for k in range(count):
+        e = 0x20 + k * 0x20
+        if e + 0x20 > len(blob):
+            break
+        _, size, off, fmt, w, h = struct.unpack_from('<IIIIHH', blob, e)
+        if fmt in FORMATS and w and h:
+            n = w * h * FORMATS[fmt][0] // 8
+            out.append((w, h, fmt, blob[tex_off + off:tex_off + off + n]))
+    return out
+
+
+def write_png(path, w, h, rows):
+    """Grayscale PNG from a list of h rows of w bytes."""
+    import zlib
+
+    def chunk(t, d):
+        return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xFFFFFFFF)
+    raw = b''.join(b'\0' + r for r in rows)
+    with open(path, 'wb') as f:
+        f.write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 0, 0, 0, 0))
+                + chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b''))
+
+
+def save_sheet(out_dir, name, w, h, fmt, raw):
+    """Saves a texture as a grayscale PNG (alpha for A4/A8, else the first channel), rows in data
+    order, so it can be compared with a pack image."""
+    lin = decode_linear(raw, w, h, fmt)
+    bpp = len(lin) // (w * h)
+    ch = 3 if fmt in (8, 11) else 0
+    rows = [bytes(lin[(y * w) * bpp + ch:(y * w + w) * bpp:bpp]) for y in range(h)][::-1]
+    os.makedirs(out_dir, exist_ok=True)
+    write_png(os.path.join(out_dir, name), w, h, rows)
+
+
 # Path words that make a file more likely to hold the UI fonts; those files are scanned first.
 LIKELY = ('font', 'layout', 'lyt', '.arc', 'ui', 'common', 'resident', 'system', 'boot', 'menu', 'msg',
           'message', 'title', 'archive')
@@ -557,29 +599,43 @@ def main():
     print('romfs: %d files; top folders: %s' % (len(rom.files), ', '.join(
         '%s (%d)' % kv for kv in sorted(dirs.items()))))
 
+    out_dir = os.path.expanduser('~/albw-texhash-out')
     order = sorted(rom.files, key=likelihood)
-    results = []
     matched = set()
     magics = {}
     named = []
+    fonts = []
     want = {(w, h, f) for (w, h, f, _) in targets.values()}
     sizes = {w * h * FORMATS[f][0] // 8: (w, h, f) for (w, h, f) in want if f in FORMATS}
-    tested = {'font sheet': 0, 'layout image': 0, 'BCH texture': 0, 'exact-size file': 0}
+    tested = []
+    saved = [0]
+    seen = set()
 
-    def check(kind, path, w, h, fmt, raw):
-        if (w, h, fmt) not in want or fmt not in FORMATS:
+    def check(kind, path, w, h, fmt, raw, save=False):
+        if fmt not in FORMATS:
             return
         n = w * h * FORMATS[fmt][0] // 8
         if len(raw) < n:
             return
         raw = raw[:n]
-        tested[kind] += 1
-        old = cityhash64(decode_linear(raw, w, h, fmt))
-        new = cityhash64(raw)
-        for hv, label in ((old, 'old'), (new, 'new')):
+        if save and saved[0] < 40:
+            saved[0] += 1
+            save_sheet(out_dir, '%02d_%dx%d_f%d.png' % (saved[0], w, h, fmt), w, h, fmt, raw)
+            tested.append('    saved as %02d_%dx%d_f%d.png' % (saved[0], w, h, fmt))
+        if (w, h, fmt) not in want:
+            return
+        variants = [('old', cityhash64(decode_linear(raw, w, h, fmt))), ('new', cityhash64(raw))]
+        if w != h and (h, w, fmt) in want:
+            variants.append(('old swapped', cityhash64(decode_linear(raw, h, w, fmt))))
+        hit = ''
+        for label, hv in variants:
             if hv in targets:
                 matched.add(hv)
-                print('  MATCH (%s hash) %s in %s: %s' % (label, kind, path, targets[hv][3]), flush=True)
+                hit += '  <== MATCH (%s): %s' % (label, targets[hv][3])
+        tested.append('  %s %s %dx%d %s: %s%s' % (kind, path, w, h, FORMAT_NAMES[fmt], '  '.join(
+            '%s %016X' % v for v in variants), hit))
+        if hit:
+            print('  MATCH %s in %s' % (kind, path), flush=True)
 
     t0 = time.time()
     for i, e in enumerate(order):
@@ -593,14 +649,24 @@ def main():
             low = path.lower()
             if 'fnt' in low or 'font' in low:
                 named.append('%s  %d bytes  starts %s' % (path, len(b), b[:16].hex()))
+            if b[:4] in (b'CFNT', b'FFNT', b'CFNA', b'CFNU', b'FFNA', b'FFNU'):
+                fonts.append('%s  %s  %d bytes' % (path, b[:4].decode(), len(b)))
             for off, font in fonts_in(b):
-                for k, w, h, fmt, raw in font_sheets(font):
-                    results.append((path, off, k, w, h, fmt, raw))
-                    check('font sheet', path, w, h, fmt, raw)
+                sheets = font_sheets(font)
+                fonts.append('%s @%X %s: %d sheets %s' % (path, off, font[:4].decode(), len(sheets), ', '.join(
+                    '%dx%d %s' % (w, h, FORMAT_NAMES.get(f & 0x7FFF, f) + (' compressed' if f & 0x8000 else ''))
+                    for _, w, h, f, _ in sheets[:3])))
+                for k, w, h, fmt, raw in sheets:
+                    key = hashlib.md5(raw).digest()
+                    if key not in seen:   # the same font is also seen inside its parent archive
+                        seen.add(key)
+                        check('font sheet %d' % k, path, w, h, fmt & 0x7FFF if not fmt & 0x8000 else 99, raw, True)
             for w, h, fmt, raw in lim_textures(b):
                 check('layout image', path, w, h, fmt, raw)
             for w, h, fmt, raw in bch_textures(b):
-                check('BCH texture', path, w, h, fmt, raw)
+                check('BCH texture', path, w, h, fmt, raw, (w, h, fmt) in want)
+            for w, h, fmt, raw in ctpk_textures(b):
+                check('CTPK texture', path, w, h, fmt, raw, (w, h, fmt) in want)
             if len(b) in sizes:
                 w, h, fmt = sizes[len(b)]
                 check('exact-size file', path, w, h, fmt, b)
@@ -608,50 +674,26 @@ def main():
             print('  stopping early: every pack texture matched')
             break
 
-    print('\nchecked against the pack: %s' % ', '.join('%d %s' % (v, k) for k, v in tested.items()))
+    print('\nfonts found: %d' % len(fonts))
+    for line in fonts[:40]:
+        print('  ' + line)
+    print('textures checked against the pack (same size and format): %d' % sum(
+        1 for t in tested if not t.startswith('    saved')))
+    for line in tested[:80]:
+        print(line)
     print('files with "fnt" or "font" in the path: %d' % len(named))
-    for line in named[:40]:
+    for line in named[:20]:
         print('  ' + line)
     print('file types seen (extension, first 4 bytes, count):')
-    for (ext, tag), c in sorted(magics.items(), key=lambda kv: -kv[1])[:60]:
+    for (ext, tag), c in sorted(magics.items(), key=lambda kv: -kv[1])[:25]:
         print('  %-10s %-10s %d' % (ext, tag, c))
-
-    if matched:
-        print()
-        for hv in matched:
-            print('RESULT: MATCH for %s' % targets[hv][3])
-        print('The port can reproduce Citra\'s hash. Paste this whole output back to Claude.')
-        return
-    if not results:
-        print('\nRESULT: no match and no CFNT font. Paste this whole output back to Claude.')
-        sys.exit(2)
-
-    print('\n%d font sheets found' % len(results))
-    hits = []
-    for path, off, k, w, h, fmt, raw in results:
-        fname = FORMAT_NAMES.get(fmt & 0x7FFF, str(fmt))
-        line = '%s @%X sheet %d: %dx%d %s' % (path, off, k, w, h, fname)
-        if fmt & 0x8000 or (fmt & 0x7FFF) not in FORMATS:
-            print(line + '  (compressed or unsupported format, skipped)')
-            continue
-        old = cityhash64(decode_linear(raw, w, h, fmt))
-        new = cityhash64(raw)
-        tag = ''
-        if old in targets:
-            tag += '  <== MATCH old hash: ' + targets[old][3]
-            hits.append(('old', targets[old][3]))
-        if new in targets:
-            tag += '  <== MATCH new hash: ' + targets[new][3]
-            hits.append(('new', targets[new][3]))
-        print('%s\n    old %016X  new %016X%s' % (line, old, new, tag))
+    if saved[0]:
+        print('\n%d texture images saved in %s' % (saved[0], out_dir))
 
     print()
-    if hits:
-        for kind, n in hits:
-            print('RESULT: MATCH (%s hash) for %s' % (kind, n))
-        print('The port can reproduce Citra\'s hash. Tell Claude it matched.')
-    else:
-        print('RESULT: no match. Paste this whole output back to Claude.')
+    for hv, (w, h, f, n) in targets.items():
+        print('RESULT: %s for %s' % ('MATCH' if hv in matched else 'no match', n))
+    print('Paste this whole output back to Claude, and send the images in %s if there are any.' % out_dir)
 
 
 if __name__ == '__main__':
