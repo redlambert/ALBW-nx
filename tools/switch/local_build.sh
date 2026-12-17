@@ -165,7 +165,7 @@ xargs -a "$B/todo.txt" -P "$JOBS" -I{} sh -c '
 echo "[6/8] Building the runtime"
 pyrun tools/switch/mkshaders.py runtime "$B" || fail "the renderer's shaders did not compile (see above)"
 CFLAGS="-O2 $ARCH -ffunction-sections -fdata-sections -fno-strict-aliasing -ffp-contract=off -Wall -Wno-unused -Wno-format-truncation -D__SWITCH__ -DMSR_FN_PROF -I$DEVKITPRO/libnx/include -Iruntime/cpu -Iruntime/os -Iruntime/gpu -I$B/nxout"
-RT="cpu/dispatch.c cpu/native.c os/log.c os/mem.c os/svc.c os/kernel.c os/boot.c os/hle_apt.c os/hle_hid_gsp.c os/hle_fs_cfg.c os/sched.c os/hle_dsp.c os/dsp_audio.c os/audio_stretch.c gpu/pica_cmd.c gpu/pica_shader.c gpu/sw_raster.c gpu/sw_light.c gpu/frame_plan.c gpu/capture.c gpu/vsgen.c gpu/fs_straight.c gpu/eye_reuse.c gpu/dk/dk_pica.c switch/port_menu.c switch/albw_ui.c switch/main_nx.c"
+RT="cpu/dispatch.c cpu/native.c os/log.c os/mem.c os/svc.c os/kernel.c os/boot.c os/hle_apt.c os/hle_hid_gsp.c os/hle_fs_cfg.c os/sched.c os/hle_dsp.c os/dsp_audio.c os/audio_stretch.c gpu/pica_cmd.c gpu/pica_shader.c gpu/sw_raster.c gpu/sw_light.c gpu/frame_plan.c gpu/capture.c gpu/vsgen.c gpu/fs_straight.c gpu/eye_reuse.c gpu/dk/dk_pica.c gpu/dk/texpack.c switch/port_menu.c switch/albw_ui.c switch/main_nx.c"
 rm -f "$B/rt_failed.txt"
 for f in $RT; do echo "$f"; done | xargs -P "$JOBS" -I{} sh -c '
     f="{}"

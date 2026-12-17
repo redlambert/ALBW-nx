@@ -64,7 +64,22 @@ through to the end, so expect problems further in. Reports are very welcome (see
 The port menu sets the screen layout, minimap, pause, clocks, renderer options, the frame counter
 and the button mapping. Settings apply at once and are saved.
 
-## Reporting problems
+## HD texture packs
+
+Texture packs made for Citra, Lime3DS or Azahar (folders of `tex1_WxH_HASH_FMT.png` files) work
+here. Put a pack's folder anywhere inside `sdmc:/switch/albw-nx/textures/`, for example
+`sdmc:/switch/albw-nx/textures/hd-font/`, with its `pack.json` if it has one.
+
+- The first start after adding or changing a pack prepares it (a few seconds per large image) and
+  saves the result in `textures/.cache/`. Later starts load it straight away. Deleting `.cache` is
+  always safe: it is made again
+- Each texture is shrunk to at most 4x the original size (a 512x1024 font becomes 2048x4096), which
+  is already sharper than the Switch screen can show and keeps graphics memory in check
+- Textures are matched exactly as Citra matches them. A pack made for another region's copy of the
+  game can name different textures; those are simply not used
+- The log (`switchlogs/runNNN`) lists what was prepared, loaded and first used, under `texpack:`
+
+
 
 Each start writes a log folder to `sdmc:/switch/albw-nx/switchlogs/runNNN`. Open an issue with the
 latest run folder (zip it), what you were doing and what went wrong. A picture (both sticks) helps

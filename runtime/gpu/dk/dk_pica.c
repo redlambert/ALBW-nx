@@ -27,6 +27,7 @@
 #include "vsgen.h"
 #include "fs_straight.h"
 #include "dk_shaders.h"   // generated at build time from the .glsl files (uam)
+#include "texpack.h"
 
 #define DYN_SIZE (32u << 20)
 #define IMG_SIZE (128u << 20)
@@ -1051,6 +1052,7 @@ typedef struct {
     u64 hash;
     unsigned checked_frame;
     DkImage img;
+    DkImage* hd;   // the HD texture pack's replacement for these pixels (texpack.c), or 0
 } Tex;
 
 #define MAX_TEX 512
@@ -1144,6 +1146,117 @@ static void decode_texture(const u8* src, u32 fmt, u32 w, u32 h, u8* dst) {
         }
 }
 
+// ---- HD texture packs (texpack.c) ------------------------------------------------------------------
+// Pack textures are uploaded once at boot into their own memory (dkr_texpack_load) and stay there.
+// A texture is matched when its pixels are (re)loaded, so the hash is computed only when it changes,
+// and only for textures whose size and format some pack texture has.
+#define HD_MAX_SCALE 4                 // at most 4x the original size (2048 x 4096 for the font)
+#define HD_MEM_LIMIT (256u << 20)      // graphics memory the packs may use; textures past it are skipped
+static DkMemBlock g_hd_mem;
+static DkImage* g_hd_img;
+static u8* g_hd_ok;
+static int g_hd_n;
+static unsigned g_hd_matches;
+#define TEX_OUT(t) ((t)->hd ? (t)->hd : &(t)->img)
+
+static DkImage* hd_lookup(u32 v, u32 fmt, u32 w, u32 h, int vram) {
+    if (!g_hd_n || !texpack_wants(w, h, fmt)) return 0;
+    if (vram) sync_range(v, w * h * k_tex_bits[fmt] / 8);   // the GPU's copy of VRAM, if newer
+    int i = texpack_match(g_mem + v, fmt, w, h);
+    if (i < 0 || !g_hd_ok[i]) return 0;
+    if (!g_hd_matches++) msr_receipt("texpack: first HD texture in use (%ux%u, format %u)", w, h, fmt);
+    return &g_hd_img[i];
+}
+
+void dkr_texpack_load(const char* dir) {
+    int n = texpack_scan(dir, HD_MAX_SCALE);
+    if (n <= 0) return;
+    g_hd_img = calloc(n, sizeof(DkImage));
+    g_hd_ok = calloc(n, 1);
+    DkImageLayout* lay = calloc(n, sizeof(DkImageLayout));
+    if (!g_hd_img || !g_hd_ok || !lay) { free(lay); return; }
+    // one memory block for all of them, laid out first so its size is known
+    u64 total = 0, biggest = 0;
+    for (int i = 0; i < n; i++) {
+        u32 w, h;
+        texpack_size(i, &w, &h);
+        DkImageLayoutMaker lm;
+        dkImageLayoutMakerDefaults(&lm, g_dev);
+        lm.format = DkImageFormat_RGBA8_Unorm;
+        lm.dimensions[0] = w;
+        lm.dimensions[1] = h;
+        dkImageLayoutInitialize(&lay[i], &lm);
+        u64 al = dkImageLayoutGetAlignment(&lay[i]), sz = dkImageLayoutGetSize(&lay[i]);
+        u64 at = (total + al - 1) & ~(al - 1);
+        if (at + sz > HD_MEM_LIMIT) {
+            msr_receipt("texpack: over %u MB of HD textures; skipping %ux%u (the original stays)", HD_MEM_LIMIT >> 20, w, h);
+            continue;
+        }
+        g_hd_ok[i] = 1;
+        total = at + sz;
+        if ((u64)w * h * 4 > biggest) biggest = (u64)w * h * 4;
+    }
+    if (!total) { free(lay); return; }
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_dev, (total + DK_MEMBLOCK_ALIGNMENT - 1) & ~(u64)(DK_MEMBLOCK_ALIGNMENT - 1));
+    mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    g_hd_mem = dkMemBlockCreate(&mm);
+    dkMemBlockMakerDefaults(&mm, g_dev, (biggest + DK_MEMBLOCK_ALIGNMENT - 1) & ~(u64)(DK_MEMBLOCK_ALIGNMENT - 1));
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    DkMemBlock staging = g_hd_mem ? dkMemBlockCreate(&mm) : 0;
+    dkMemBlockMakerDefaults(&mm, g_dev, 0x10000);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    DkMemBlock cmdmem = staging ? dkMemBlockCreate(&mm) : 0;
+    if (!cmdmem) {
+        msr_receipt("texpack: not enough graphics memory for %u MB of HD textures; none loaded", (unsigned)(total >> 20));
+        if (staging) dkMemBlockDestroy(staging);
+        if (g_hd_mem) dkMemBlockDestroy(g_hd_mem);
+        g_hd_mem = 0;
+        free(lay);
+        return;
+    }
+    DkCmdBufMaker cm;
+    dkCmdBufMakerDefaults(&cm, g_dev);
+    DkCmdBuf cmd = dkCmdBufCreate(&cm);
+    u64 t0 = armGetSystemTick();
+    u64 pos = 0;
+    int loaded = 0;
+    for (int i = 0; i < n; i++) {
+        if (!g_hd_ok[i]) continue;
+        u32 w, h;
+        texpack_size(i, &w, &h);
+        u64 al = dkImageLayoutGetAlignment(&lay[i]);
+        pos = (pos + al - 1) & ~(al - 1);
+        dkImageInitialize(&g_hd_img[i], &lay[i], g_hd_mem, (u32)pos);
+        pos += dkImageLayoutGetSize(&lay[i]);
+        u8* px = texpack_pixels(i);
+        if (!px) { g_hd_ok[i] = 0; continue; }
+        memcpy(dkMemBlockGetCpuAddr(staging), px, (size_t)w * h * 4);
+        free(px);
+        dkCmdBufClear(cmd);
+        dkCmdBufAddMemory(cmd, cmdmem, 0, 0x10000);
+        DkImageView iv;
+        dkImageViewDefaults(&iv, &g_hd_img[i]);
+        DkCopyBuf cb = {dkMemBlockGetGpuAddr(staging), 0, 0};
+        DkImageRect r = {0, 0, 0, w, h, 1};
+        dkCmdBufCopyBufferToImage(cmd, &cb, &iv, &r, 0);
+        DkCmdList list = dkCmdBufFinishList(cmd);
+        mutexLock(g_qlock);
+        dkQueueSubmitCommands(g_q, list);
+        dkQueueFlush(g_q);
+        dkQueueWaitIdle(g_q);   // the staging memory is reused for the next texture
+        mutexUnlock(g_qlock);
+        loaded++;
+    }
+    dkCmdBufDestroy(cmd);
+    dkMemBlockDestroy(cmdmem);
+    dkMemBlockDestroy(staging);
+    free(lay);
+    g_hd_n = n;
+    msr_receipt("texpack: %d HD textures uploaded (%u MB, %u ms)", loaded, (unsigned)(total >> 20),
+                (unsigned)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
+}
+
 static void tex_create(Tex* t, u32 w, u32 h) {
     led_add(LED_TEX_NEW, 1);
     DkImageLayoutMaker lm;
@@ -1184,7 +1297,7 @@ static DkImage* tex_get(u32 paddr, u32 fmt, u32 w, u32 h) {
     }
     if (vr) {   // decoded on the GPU from its VRAM whenever those pages changed
         u32 ver = vram_version(v, size);
-        if (hit && hit->hash == ver && hit->checked_frame != ~0u) return &hit->img;
+        if (hit && hit->hash == ver && hit->checked_frame != ~0u) return TEX_OUT(hit);
         if (!hit) {
             if (!free_t) {
                 flush(1);
@@ -1202,11 +1315,12 @@ static DkImage* tex_get(u32 paddr, u32 fmt, u32 w, u32 h) {
         u32 q[16] = {v - VRAM_BASE, w, h, fmt};
         kernel(K_TEXDECODE, q, w * h, 0, &hit->img);
         g_tex_changes++;
-        return &hit->img;
+        hit->hd = hd_lookup(v, fmt, w, h, 1);
+        return TEX_OUT(hit);
     }
-    if (hit && hit->checked_frame == g_frame) return &hit->img;
+    if (hit && hit->checked_frame == g_frame) return TEX_OUT(hit);
     u64 hs = hash_mem(g_mem + v, size);
-    if (hit && hit->hash == hs) { hit->checked_frame = g_frame; return &hit->img; }
+    if (hit && hit->hash == hs) { hit->checked_frame = g_frame; return TEX_OUT(hit); }
     if (hit) wait_before_overwrite();   // 0.5.1l: new pixels into an image earlier draws may still sample
     if (!hit) {
         if (!free_t) {   // table full: start the texture cache over
@@ -1244,7 +1358,8 @@ static DkImage* tex_get(u32 paddr, u32 fmt, u32 w, u32 h) {
     GPU_WORK();
     g_tex_written = 1;
     g_tex_changes++;
-    return &hit->img;
+    hit->hd = hd_lookup(v, fmt, w, h, 0);
+    return TEX_OUT(hit);
 }
 
 static void lut_update(void) {
