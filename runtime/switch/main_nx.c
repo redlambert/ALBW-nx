@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.5.1l"
+#define MSR_VERSION "0.5.1m"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -1239,13 +1239,15 @@ int main(int argc, char** argv) {
                     msr_receipt("  per draw: %.1f us of GPU time over %u draws (texture bindings %s, state uploads %s, GPU test %s); %u descriptors written, %u uniform uploads and %u state binds skipped",
                                 dn ? gd * 1000.0 / dn : 0.0, dn, dkr_desc_shared_now() ? "shared" : "per draw",
                                 g_set.state_every ? "every draw" : "on change",
-                                g_gpu_test_mode == 1 ? "skip draws" : g_gpu_test_mode == 2 ? "flat pixels" : g_gpu_test_mode == 6 ? "no upload waits" : "off", dw, ps, bsk);
+                                g_gpu_test_mode == 1 ? "skip draws" : g_gpu_test_mode == 2 ? "flat pixels" : g_gpu_test_mode == 6 ? "no upload waits" : g_gpu_test_mode >= 7 ? "a Shared test" : "off", dw, ps, bsk);
                     unsigned dkr_tex_wait_stat(void);
                     {
                         unsigned dkr_upload_wait_stat(void);   // 0.5.1l
+                        unsigned dkr_shared_test_stat(void);   // 0.5.1m
                         unsigned tw = dkr_tex_wait_stat();
-                        msr_receipt("  shared bindings: %u waits for a texture or render target write before a draw; %u waits before an image was written over",
-                                    tw, dkr_upload_wait_stat());
+                        unsigned uw = dkr_upload_wait_stat();
+                        msr_receipt("  shared bindings: %u waits for a texture or render target write before a draw; %u waits before an image was written over; %u draws under a Shared test",
+                                    tw, uw, dkr_shared_test_stat());
                     }
                     {
                         void dkr_kept_stats(unsigned out[4]);

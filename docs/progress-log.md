@@ -2,6 +2,25 @@
 
 Newest first.
 
+## 2026-12-16: 0.5.1m, Per draw again and four Shared tests (run013, run014)
+
+- run013 was still 0.5.1k (receipt first line); the build had not been redone. run014 is 0.5.1l:
+  the waits before overwrites ran (about 11,000 per 5 s) and the title screen UI flickered the same
+- So 0.5.1l's cause (images written over in place) was wrong, or not the only one. With two fixes
+  that changed nothing seen (0.5.1k was no fix, 0.5.1l was), no third guess: a test build instead
+- Record set straight: the flicker fixed before (0.5.1i) was Draw state Translated's; Check still
+  fixes that. Shared texture bindings have flickered since 0.5.1 (run004, parked, cause unknown).
+  0.5.1k turned Shared on as the default on the strength of run011's overworld A/B turns, with no
+  text boxes or title screen seen, though the handoff listed it as open. That brought it back
+- 0.5.1m:
+  - Texture bindings Per draw by default again (key descperdraw5)
+  - GPU test row, this session only, each changing one thing before every draw that uses the
+    shared set: "Shared: wait" (full barrier), "Shared: new cache" (descriptor and image caches
+    invalidated, the upstream per-write invalidate 0.5.1 removed), "Shared: both", "Shared:
+    rebind" (the shared set bound again, as Per draw binds its own). Receipt: the shared bindings
+    line counts the draws a test acted on; menu lines time each change
+  - 0.5.1l's waits stay on (harmless, about 0.1 ms a picture, and they close a real race)
+
 ## 2026-12-14: 0.5.1l, a wait before images are written over (run012)
 
 - run012 (0.5.1k, Shared by default, overclock still on: CPU 1581, GPU 460): the title screen's UI

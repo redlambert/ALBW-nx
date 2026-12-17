@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-14 (0.5.1l).
+on 2026-12-16 (0.5.1m).
 
 ## What this is
 
@@ -135,8 +135,9 @@ on 2026-12-14 (0.5.1l).
    - 3 "Look up state again": gone means the kept structure (target, translation, state binds)
    The receipt's "reuse test" line confirms each choice was active. Find the exact cause in that
    part, fix it, then remove the row
-2. (0.5.1k: Shared is now the default; run011 showed no flicker with Draw state Check, text boxes
-   not yet checked.) Shared texture bindings flickered far worse than Per draw in run004. Upstream parked it too ("test10b").
+2. (0.5.1m: Per draw is the default again. Shared flickers on the title screen and UI, run012 to
+   run014; 0.5.1l's waits before overwrites did not help.) Shared texture bindings flickered far
+   worse than Per draw in run004. Upstream parked it too ("test10b").
    One theory, not tested: the GPU's descriptor cache holds lines covering slots written later
    (0.5.1 removed upstream's per-write `DkInvalidateFlags_Descriptors`). Shared matters for speed:
    in MSR-nx it gave +10 to 13 fps, and run003 shows the GPU is the limit in busy scenes
@@ -160,16 +161,20 @@ receipt line per render target. Its Capture 1 s crashed the game (see the progre
 0.5.1k (uploaded, run012): Texture bindings Shared by default (run011: 59.9 against 39 at stock
 GPU clock at a slow spot), Capture off the GPU test row. run012: UI flicker at the title screen.
 
-0.5.1l (to be uploaded): a full barrier before textures, the light tables and CPU render target
-uploads are written over in place (see the progress log); "No upload waits" on the GPU test row.
+0.5.1l (uploaded, run014): a full barrier before textures, the light tables and CPU render target
+uploads are written over in place. It did not stop the Shared flicker.
+
+0.5.1m (to be uploaded): Per draw by default again; four Shared tests on the GPU test row.
 
 ## Next step
 
-Alec's 0.5.1l session: the title screen (flicker gone?), then GPU test "No upload waits" there (does
-it come back?) and back to Off; then NPC text boxes, the old slow spots, at stock clocks if he
-turns the outside overclock off. If the flicker stays with the waits on, the cause is elsewhere:
-compare against Per draw and look at writes into images not covered (kernels skip their barrier
-when g_clean). If it holds, next is speed at stock clocks and Screen buffers 3.
+Alec's 0.5.1m session at the title screen: Texture bindings Shared (flicker), then each GPU test
+"Shared: ..." choice for about 10 s, noting which stop the flicker, then GPU test Off and Texture
+bindings Per draw. Fix from what stops it: wait (a missing barrier somewhere), new cache (stale
+descriptor or image cache; put back the per-write invalidate), rebind (the bind itself does
+something the shared path lacks). If none stops it, the shared slots' contents are wrong: check the
+handles and the slot ring against the descriptors per draw. Never make Shared the default again
+without the title screen and text boxes checked.
 
 ## Touch menus: what other ports do (researched Dec 2026)
 

@@ -288,6 +288,12 @@ static const DkShader* g_flat_fsh;
 // while it is open.
 static volatile int g_gpu_test_pending;
 static volatile int g_upload_wait = 1;   // 0.5.1l: see wait_before_overwrite
+// 0.5.1m: Shared tests on the GPU test row (this session only), to find why Shared flickers where Per
+// draw does not (run012 to run014; 0.5.1l's waits before overwrites changed nothing). Each changes
+// one thing before every draw that uses the shared set: 7 a full wait for everything before; 8 the
+// descriptor and image caches invalidated; 9 both; 10 the shared set bound again (as Per draw binds
+// its own each draw).
+static volatile int g_shared_test;
 // 0.5.1j: what was recorded since the last captured or traced step, so a step that waited can be
 // matched to its cause: 1 a descriptor set bound (a draw's own set, the shared set, a kernel's set),
 // 2 a full barrier, 4 a render target bound
@@ -298,6 +304,7 @@ static u8 g_cap_pre;
 void dkr_set_gpu_test(int m) {
     g_gpu_test = m == 1 || m == 2 ? m : 0;
     g_upload_wait = m != 6;   // 0.5.1l: "No upload waits"
+    g_shared_test = m >= 7 && m <= 10 ? m : 0;   // 0.5.1m
     g_gpu_test_pending = m;
     g_x.valid = 0;
 }
@@ -374,6 +381,7 @@ unsigned dkr_tex_wait_stat(void) { unsigned v = g_tex_waits; g_tex_waits = 0; re
 // bindings hid this (binding a set waits for the draw before), Shared showed it as UI and text
 // flicker (run012). Off only through the GPU test row's "No upload waits", to see it come back.
 static unsigned g_upload_waits;   // per report
+static unsigned g_shared_tests;   // 0.5.1m: draws a Shared test acted on, per report
 static void wait_before_overwrite(void) {
     if (!g_upload_wait || g_clean) return;   // g_clean: nothing recorded since the last full barrier
     dkCmdBufBarrier(g_cmd, DkBarrier_Full, 0);
@@ -381,6 +389,7 @@ static void wait_before_overwrite(void) {
     g_cap_pre |= CAP_PRE_BARRIER;
 }
 unsigned dkr_upload_wait_stat(void) { unsigned v = g_upload_waits; g_upload_waits = 0; return v; }
+unsigned dkr_shared_test_stat(void) { unsigned v = g_shared_tests; g_shared_tests = 0; return v; }
 static void gpu_barrier(void) {
     g_barriers_asked++;
     if (g_sync_mode >= 1 && g_clean) return;
@@ -2274,6 +2283,14 @@ static int dk_draw(int indexed) {
         g_cap_pre |= CAP_PRE_BARRIER;
         g_tex_written = 0;
         g_tex_waits++;
+    }
+    if (shared && g_shared_test) {   // 0.5.1m: see g_shared_test
+        int st = g_shared_test;
+        if (st == 7) dkCmdBufBarrier(g_cmd, DkBarrier_Full, 0);
+        else if (st == 8) dkCmdBufBarrier(g_cmd, DkBarrier_None, DkInvalidateFlags_Descriptors | DkInvalidateFlags_Image);
+        else if (st == 9) dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Descriptors | DkInvalidateFlags_Image);
+        else if (st == 10) g_desc_bound = 0;
+        g_shared_tests++;
     }
     if (shared) {
         if (g_desc_inval) { dkCmdBufBarrier(g_cmd, DkBarrier_None, DkInvalidateFlags_Descriptors); g_desc_inval = 0; }

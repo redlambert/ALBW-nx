@@ -18,8 +18,9 @@ int g_gpu_test_mode;   // switch-test10: 0 off, 1 skip draws, 2 flat pixels (thi
                        // (capture 1 s) is off the row: in run011 its GPU steps put the GPU queue in an error
                        // state and deko3d stopped the game (2359-0001); the trace and A/B ran fine
 // 0.5.1l: 6 "No upload waits" (dk_pica.c wait_before_overwrite off, to see the flicker it stops)
-#define GPU_TEST_N 6
-static const int k_gpu_test_modes[GPU_TEST_N] = {0, 1, 2, 4, 5, 6};   // the row's choices, as dkr_set_gpu_test numbers them
+// 0.5.1m: 7 to 10 the Shared tests (dk_pica.c g_shared_test)
+#define GPU_TEST_N 10
+static const int k_gpu_test_modes[GPU_TEST_N] = {0, 1, 2, 4, 5, 6, 7, 8, 9, 10};   // the row's choices, as dkr_set_gpu_test numbers them
 static const char* gpu_test_name(int m) {
     switch (m) {
     case 1: return "Skip draws";
@@ -27,6 +28,10 @@ static const char* gpu_test_name(int m) {
     case 4: return "Trace 2 s";
     case 5: return "A/B bindings";
     case 6: return "No upload waits";
+    case 7: return "Shared: wait";
+    case 8: return "Shared: new cache";
+    case 9: return "Shared: both";
+    case 10: return "Shared: rebind";
     }
     return "Off";
 }
@@ -146,7 +151,7 @@ static void save(void) {
     // written in place: the SD card cannot rename over an existing file (learned on MPH-nx)
     FILE* f = fopen(g_path, "w");
     if (!f) return;
-    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw4=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate2=%d\nminimap=%d\npausemode=%d\nbuffers=%d\nlayout15=1\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate, g_set.minimap, g_set.pause_mode, g_set.buffers);
+    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw5=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate2=%d\nminimap=%d\npausemode=%d\nbuffers=%d\nlayout15=1\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate, g_set.minimap, g_set.pause_mode, g_set.buffers);
     for (int k = 0; k < NBIND; k++) fprintf(f, "bind%d=%llu\n", k, (unsigned long long)g_set.bind[k]);
     fclose(f);
 }
@@ -158,9 +163,10 @@ void port_menu_init(const char* settings_path) {
     g_set.clock = CLOCK_STOCK;
     g_set.sync = 1;   // Fewer waits: played on since test 13 without problems
     g_set.pacing = 1;  // switch-test5: on by default, the menu turns it off for comparison
-    g_set.desc_per_draw = 0;   // 0.5.1k: Shared by default (run011, stock GPU 307 MHz at a slow spot: Shared
-                               // 59.5 to 59.9 a second, Per draw 38 to 39; no flicker seen with Draw state
-                               // Check). The descperdraw4 key, so a saved Per draw does not carry over
+    g_set.desc_per_draw = 1;   // 0.5.1m: Per draw again. 0.5.1k made Shared the default for its speed (run011:
+                               // 59.9 against 39 at a slow spot) but it flickers on the title screen and
+                               // UI (run012 to run014), as in run004. The descperdraw5 key, so 0.5.1k's
+                               // saved Shared does not carry over
     g_set.state_every = 0;   // 0.5.0: the settings played through test 22 (state on change, screens and
     g_set.screens_vram = 1;  // copies through VRAM) are the defaults for a fresh install
     g_set.copies = 1;
@@ -189,7 +195,7 @@ void port_menu_init(const char* settings_path) {
             else if (sscanf(line, "fps60=%d", &v) == 1) g_set.fps60 = v != 0;
             else if (sscanf(line, "gxthread=%d", &v) == 1) g_set.gxthread = v != 0;
             else if (sscanf(line, "pacing=%d", &v) == 1) g_set.pacing = v != 0;
-            else if (sscanf(line, "descperdraw4=%d", &v) == 1) g_set.desc_per_draw = v != 0;
+            else if (sscanf(line, "descperdraw5=%d", &v) == 1) g_set.desc_per_draw = v != 0;
             else if (sscanf(line, "buffers=%d", &v) == 1) g_set.buffers = v != 0;
             else if (sscanf(line, "stateevery=%d", &v) == 1) g_set.state_every = v != 0;
             else if (sscanf(line, "noskip=%d", &v) == 1) g_set.noskip = v != 0;
