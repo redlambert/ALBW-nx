@@ -1,7 +1,7 @@
 """albw-nx: checks that this port can compute the same texture hashes Citra uses for custom
 texture packs, before any loader is written for the Switch.
 
-It finds the game's fonts (CFNT) in romfs.bin, hashes every font sheet the way Citra does, and
+It finds the game's fonts (CFNT/FFNT) and textures in romfs.bin, hashes every font sheet the way Citra does, and
 compares the results with the hashes in a pack's file names (tex1_WxH_HASH_FMT.png).
 
 Two hashes are computed for each sheet, both CityHash64, matching Citra/Azahar
@@ -336,18 +336,149 @@ def yaz0_fast(data):
     return bytes(out)
 
 
-def walk_fast(blob, name, depth=0):
-    """Yields (path, bytes) for a file and everything nested in it (Yaz0, SARC)."""
-    if blob[:4] == b'Yaz0':
-        blob = yaz0_fast(blob)
-    yield name, blob
-    if blob[:4] == b'SARC' and depth < 4:
-        for n, b in sarc(blob):
-            yield from walk_fast(b, name + '/' + n, depth + 1)
+def darc(data):
+    """Files of a darc archive (3DS layout archives): (name, bytes)."""
+    if data[:4] != b'darc':
+        return []
+    table, data_start = struct.unpack_from('<I', data, 0x10)[0], struct.unpack_from('<I', data, 0x18)[0]
+    count = struct.unpack_from('<I', data, table + 8)[0]
+    names = table + count * 12
+    out = []
+    stack = []   # (end index, path) of open directories
+    path = ''
+    for k in range(count):
+        while stack and k >= stack[-1][0]:
+            stack.pop()
+            path = stack[-1][1] if stack else ''
+        no, a, b = struct.unpack_from('<III', data, table + k * 12)
+        p = names + (no & 0xFFFFFF)
+        e = p
+        while data[e:e + 2] != b'\0\0':
+            e += 2
+        name = data[p:e].decode('utf-16le', 'replace')
+        if no & 0x01000000:
+            if k:
+                stack.append((b, path + '/' + name if name not in ('', '.') else path))
+                path = stack[-1][1]
+        else:
+            out.append((path + '/' + name, data[a:a + b]))
+    return out
 
+
+RAW_EXT = ('.bch', '.byaml', '.bcstm', '.bcwav', '.bcsar', '.bflim', '.bclim', '.msbt', '.bcma')
+
+
+def unpack(blob, name):
+    """The blob with any Yaz0 or LZ10/LZ11 compression removed."""
+    if blob[:4] == b'Yaz0':
+        return yaz0_fast(blob)
+    if blob[:1] in (b'\x10', b'\x11') and not name.lower().endswith(RAW_EXT) and len(blob) > 8:
+        size = int.from_bytes(blob[1:4], 'little') or struct.unpack_from('<I', blob, 4)[0]
+        if len(blob) < size < len(blob) * 32:
+            return lz1x(blob) or blob
+    return blob
+
+
+def walk_fast(blob, name, depth=0):
+    """Yields (path, bytes) for a file and everything nested in it (Yaz0, LZ, SARC, darc)."""
+    blob = unpack(blob, name)
+    yield name, blob
+    if depth < 5:
+        kids = []
+        if blob[:4] == b'SARC':
+            kids = sarc(blob)
+        elif blob[:4] == b'darc':
+            kids = darc(blob)
+        for n, b in kids:
+            yield from walk_fast(b, name + '/' + n.lstrip('/'), depth + 1)
+
+
+# ---------------------------------------------------------------------------------------------
+# Textures outside fonts: layout images (CLIM/FLIM) and BCH textures (found from GPU commands)
+# ---------------------------------------------------------------------------------------------
+
+# CLIM/FLIM format numbers to PICA format numbers
+LIM_TO_PICA = {0: 7, 1: 8, 2: 9, 3: 5, 4: 6, 5: 3, 6: 1, 7: 2, 8: 4, 9: 0, 10: 12, 11: 13, 12: 10, 13: 11}
+
+
+def lim_textures(blob):
+    """(width, height, format, raw) candidates for a CLIM or FLIM image (footer at the end)."""
+    if len(blob) < 0x28 or blob[-0x28:-0x24] not in (b'CLIM', b'FLIM'):
+        return []
+    imag = len(blob) - 0x14
+    if blob[imag:imag + 4] != b'imag':
+        return []
+    w, h = struct.unpack_from('<HH', blob, imag + 8)
+    if blob[-0x28:-0x24] == b'CLIM':
+        f = struct.unpack_from('<I', blob, imag + 12)[0]
+    else:
+        f = blob[imag + 14]
+    fmt = LIM_TO_PICA.get(f)
+    if fmt is None:
+        return []
+
+    def p2(v):
+        n = 8
+        while n < v:
+            n *= 2
+        return n
+    data = blob[:len(blob) - 0x28]
+    out = []
+    for cw, ch in {(w, h), (p2(w), p2(h)), (h, w), (p2(h), p2(w))}:
+        out.append((cw, ch, fmt, data))
+    return out
+
+
+def bch_textures(blob):
+    """(width, height, format, raw) for textures set up by a BCH file's GPU commands."""
+    if blob[:4] != b'BCH\0':
+        return []
+    back = blob[4]
+    o = 8
+    hdr = []
+    for _ in range(6 if back > 0x20 else 5):
+        hdr.append(struct.unpack_from('<I', blob, o)[0])
+        o += 4
+    if back > 0x20:
+        _, _, gpu_off, data_off, _, _ = hdr
+    else:
+        _, _, gpu_off, data_off, _ = hdr
+    lens = []
+    for _ in range(6 if back > 0x20 else 5):
+        lens.append(struct.unpack_from('<I', blob, o)[0])
+        o += 4
+    gpu_len = lens[2]
+    end = min(len(blob), gpu_off + gpu_len)
+    out = []
+    size = addr = None
+    p = gpu_off
+    while p + 8 <= end:
+        param, head = struct.unpack_from('<II', blob, p)
+        reg = head & 0xFFFF
+        extra = (head >> 20) & 0xFF
+        seq = head >> 31
+        vals = [param] + [struct.unpack_from('<I', blob, p + 8 + 4 * k)[0]
+                          for k in range(extra) if p + 8 + 4 * k + 4 <= end]
+        for k, v in enumerate(vals):
+            r = reg + (k if seq else 0)
+            if r == 0x82:
+                size = ((v >> 16) & 0x7FF, v & 0x7FF)
+            elif r == 0x85:
+                addr = v
+            elif r == 0x8E and size and addr is not None:
+                w, h = size
+                fmt = v & 0xF
+                if fmt in FORMATS and w and h:
+                    n = w * h * FORMATS[fmt][0] // 8
+                    for base in (data_off + addr, addr):
+                        if 0 <= base and base + n <= len(blob):
+                            out.append((w, h, fmt, blob[base:base + n]))
+                size = addr = None
+        p += 8 + ((extra + 1) // 2) * 8
+    return out
 
 # Path words that make a file more likely to hold the UI fonts; those files are scanned first.
-LIKELY = ('font', 'layout', 'lyt', 'ui', 'common', 'resident', 'system', 'boot', 'menu', 'msg',
+LIKELY = ('font', 'layout', 'lyt', '.arc', 'ui', 'common', 'resident', 'system', 'boot', 'menu', 'msg',
           'message', 'title', 'archive')
 
 
@@ -357,29 +488,40 @@ def likelihood(entry):
 
 
 def fonts_in(blob):
-    """(offset, bytes) of each CFNT inside a blob."""
+    """(offset, bytes) of each CFNT or FFNT font inside a blob."""
     found = []
-    p = blob.find(b'CFNT')
-    while p != -1:
-        if p % 4 == 0 and blob[p + 4:p + 6] in (b'\xff\xfe', b'\xfe\xff'):
-            size = struct.unpack_from('<I', blob, p + 0x0C)[0]
-            if 0x20 < size <= len(blob) - p:
-                found.append((p, blob[p:p + size]))
-        p = blob.find(b'CFNT', p + 4)
+    for magic in (b'CFNT', b'FFNT'):
+        p = blob.find(magic)
+        while p != -1:
+            if p % 4 == 0 and blob[p + 4:p + 6] in (b'\xff\xfe', b'\xfe\xff'):
+                size = struct.unpack_from('<I', blob, p + 0x0C)[0]
+                if 0x20 < size <= len(blob) - p:
+                    found.append((p, blob[p:p + size]))
+            p = blob.find(magic, p + 4)
     return found
 
 
 def font_sheets(font):
-    """(index, width, height, format, raw bytes) for each sheet of a CFNT."""
+    """(index, width, height, format, raw bytes) for each sheet of a CFNT or FFNT font.
+    CFNT (older) and FFNT (newer, .bffnt) lay out the TGLP block differently, so both are read
+    and the one whose sheet size agrees with its width, height and format is used."""
     p = font.find(b'TGLP')
     if p == -1:
         return []
-    (sheet_size, n, fmt, cols, rows, w, h, data_off) = struct.unpack_from('<IHHHHHHI', font, p + 0x0C)
-    sheets = []
-    for k in range(n):
-        o = data_off + k * sheet_size
-        sheets.append((k, w, h, fmt, font[o:o + sheet_size]))
-    return sheets
+    layouts = []
+    # CFNT: sheet size, sheet count (u16), format, cols, rows, width, height, data offset
+    size, n, fmt, _, _, w, h, off = struct.unpack_from('<IHHHHHHI', font, p + 0x0C)
+    layouts.append((size, n, fmt, w, h, off))
+    # FFNT: sheet count (u8) at 0x0A; sheet size, baseline, format, rows, cols, width, height, offset
+    n2 = font[p + 0x0A]
+    size2, _, fmt2, _, _, w2, h2, off2 = struct.unpack_from('<IHHHHHHI', font, p + 0x0C)
+    layouts.append((size2, n2, fmt2, w2, h2, off2))
+    for size, n, fmt, w, h, off in (layouts[::-1] if font[:4] == b'FFNT' else layouts):
+        f = fmt & 0x7FFF
+        if f in FORMATS and w * h * FORMATS[f][0] // 8 == size and 0 < n < 256:
+            return [(k, w, h, fmt, font[off + k * size:off + (k + 1) * size]) for k in range(n)]
+    size, n, fmt, w, h, off = layouts[1] if font[:4] == b'FFNT' else layouts[0]
+    return [(k, w, h, fmt, font[off + k * size:off + (k + 1) * size]) for k in range(min(n, 64))]
 
 
 def pack_hashes(path):
@@ -418,30 +560,70 @@ def main():
     order = sorted(rom.files, key=likelihood)
     results = []
     matched = set()
+    magics = {}
+    named = []
+    want = {(w, h, f) for (w, h, f, _) in targets.values()}
+    sizes = {w * h * FORMATS[f][0] // 8: (w, h, f) for (w, h, f) in want if f in FORMATS}
+    tested = {'font sheet': 0, 'layout image': 0, 'BCH texture': 0, 'exact-size file': 0}
+
+    def check(kind, path, w, h, fmt, raw):
+        if (w, h, fmt) not in want or fmt not in FORMATS:
+            return
+        n = w * h * FORMATS[fmt][0] // 8
+        if len(raw) < n:
+            return
+        raw = raw[:n]
+        tested[kind] += 1
+        old = cityhash64(decode_linear(raw, w, h, fmt))
+        new = cityhash64(raw)
+        for hv, label in ((old, 'old'), (new, 'new')):
+            if hv in targets:
+                matched.add(hv)
+                print('  MATCH (%s hash) %s in %s: %s' % (label, kind, path, targets[hv][3]), flush=True)
+
     t0 = time.time()
     for i, e in enumerate(order):
         if i % 25 == 0:
             print('  scanning %d/%d (%ds) %s' % (i, len(order), time.time() - t0, e[0]), flush=True)
-        blob = rom.read(e)
-        if e[0].lower().endswith('.lz'):
-            blob = lz1x(blob) or blob
-        for path, b in walk_fast(blob, e[0]):
+        for path, b in walk_fast(rom.read(e), e[0]):
+            ext = os.path.splitext(path)[1].lower() or '(none)'
+            m = b[:4]
+            tag = m.decode('latin-1') if all(32 <= c < 127 for c in m) else m.hex()
+            magics[(ext, tag)] = magics.get((ext, tag), 0) + 1
+            low = path.lower()
+            if 'fnt' in low or 'font' in low:
+                named.append('%s  %d bytes  starts %s' % (path, len(b), b[:16].hex()))
             for off, font in fonts_in(b):
                 for k, w, h, fmt, raw in font_sheets(font):
                     results.append((path, off, k, w, h, fmt, raw))
-                    if fmt in FORMATS and not fmt & 0x8000:
-                        old = cityhash64(decode_linear(raw, w, h, fmt))
-                        new = cityhash64(raw)
-                        if old in targets or new in targets:
-                            matched.add(old if old in targets else new)
-                            print('  found a match in %s' % path, flush=True)
-        # The font sheet is the one target a CFNT can hold; stop once it is matched.
-        if any(targets[h][2] == 11 for h in matched) or matched == set(targets):
-            print('  stopping early: font sheet matched')
+                    check('font sheet', path, w, h, fmt, raw)
+            for w, h, fmt, raw in lim_textures(b):
+                check('layout image', path, w, h, fmt, raw)
+            for w, h, fmt, raw in bch_textures(b):
+                check('BCH texture', path, w, h, fmt, raw)
+            if len(b) in sizes:
+                w, h, fmt = sizes[len(b)]
+                check('exact-size file', path, w, h, fmt, b)
+        if matched == set(targets):
+            print('  stopping early: every pack texture matched')
             break
 
+    print('\nchecked against the pack: %s' % ', '.join('%d %s' % (v, k) for k, v in tested.items()))
+    print('files with "fnt" or "font" in the path: %d' % len(named))
+    for line in named[:40]:
+        print('  ' + line)
+    print('file types seen (extension, first 4 bytes, count):')
+    for (ext, tag), c in sorted(magics.items(), key=lambda kv: -kv[1])[:60]:
+        print('  %-10s %-10s %d' % (ext, tag, c))
+
+    if matched:
+        print()
+        for hv in matched:
+            print('RESULT: MATCH for %s' % targets[hv][3])
+        print('The port can reproduce Citra\'s hash. Paste this whole output back to Claude.')
+        return
     if not results:
-        print('\nRESULT: no CFNT font found anywhere. Paste this whole output back to Claude.')
+        print('\nRESULT: no match and no CFNT font. Paste this whole output back to Claude.')
         sys.exit(2)
 
     print('\n%d font sheets found' % len(results))
