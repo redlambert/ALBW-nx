@@ -382,6 +382,7 @@ unsigned dkr_tex_wait_stat(void) { unsigned v = g_tex_waits; g_tex_waits = 0; re
 // flicker (run012). Off only through the GPU test row's "No upload waits", to see it come back.
 static unsigned g_upload_waits;   // per report
 static unsigned g_shared_tests;   // 0.5.1m: draws a Shared test acted on, per report
+static unsigned g_clear_waits;    // 0.5.1n: waits before a clear, per report
 static void wait_before_overwrite(void) {
     if (!g_upload_wait || g_clean) return;   // g_clean: nothing recorded since the last full barrier
     dkCmdBufBarrier(g_cmd, DkBarrier_Full, 0);
@@ -390,6 +391,7 @@ static void wait_before_overwrite(void) {
 }
 unsigned dkr_upload_wait_stat(void) { unsigned v = g_upload_waits; g_upload_waits = 0; return v; }
 unsigned dkr_shared_test_stat(void) { unsigned v = g_shared_tests; g_shared_tests = 0; return v; }
+unsigned dkr_clear_wait_stat(void) { unsigned v = g_clear_waits; g_clear_waits = 0; return v; }
 static void gpu_barrier(void) {
     g_barriers_asked++;
     if (g_sync_mode >= 1 && g_clean) return;
@@ -2180,6 +2182,16 @@ static int dk_draw(int indexed) {
         g_bound_depth = ds;
     }
     if (cs->clear_pending || (ds && ds->clear_pending)) {
+        // 0.5.1n: wait for everything recorded before the clear. The clear wrote over the target
+        // while draws recorded earlier (that sample it, or still draw into it) could be unfinished:
+        // the wait before the next draw (g_tex_written) comes after the clear. run015's GPU test
+        // tests: a full wait before every draw or binding the set again (which waits) stopped the
+        // Shared flicker, invalidating the caches did not.
+        if (!g_clean) {
+            dkCmdBufBarrier(g_cmd, DkBarrier_Full, 0);
+            g_cap_pre |= CAP_PRE_BARRIER;
+            g_clear_waits++;
+        }
         CapOp* cc = cap_begin(CAP_CLEAR);
         if (cc) {
             cc->target = cs->addr;

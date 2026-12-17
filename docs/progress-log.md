@@ -2,6 +2,22 @@
 
 Newest first.
 
+## 2026-12-16: 0.5.1n, a wait before clears (Alec's 0.5.1m tests)
+
+- Alec at the title screen with Texture bindings Shared, each GPU test choice about 10 s:
+  "Shared: wait" stopped the flicker, "Shared: new cache" did not (it came back entirely),
+  "Shared: both" stopped it, "Shared: rebind" stopped it. So a missing wait, not a stale cache
+  (the upstream per-write invalidate is not the cause). The run folder was not sent
+- Listed every GPU write in dk_pica.c: uploads (0.5.1l waits), kernels (gpu_barrier before and
+  after), the DMA and the picture copy (read only by kernels, which wait), and the clears in
+  dk_draw with nothing before them. The order there: bind the target, clear it, then the
+  g_tex_written barrier before the draw. So a clear could run while draws recorded before it, that
+  sample the target or still draw into it, were unfinished. Per draw narrowed that to the one draw
+  before (its own bind waits for the rest); Shared left it wide open
+- 0.5.1n: a full barrier before a clear when anything was recorded since the last one (g_clean).
+  Receipt: the shared bindings line counts them. Per draw stays the default until Alec has seen
+  Shared clean on the title screen and in text boxes; the Shared tests stay on the GPU test row
+
 ## 2026-12-16: 0.5.1m, Per draw again and four Shared tests (run013, run014)
 
 - run013 was still 0.5.1k (receipt first line); the build had not been redone. run014 is 0.5.1l:

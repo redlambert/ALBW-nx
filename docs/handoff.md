@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-16 (0.5.1m).
+on 2026-12-16 (0.5.1n).
 
 ## What this is
 
@@ -164,17 +164,19 @@ GPU clock at a slow spot), Capture off the GPU test row. run012: UI flicker at t
 0.5.1l (uploaded, run014): a full barrier before textures, the light tables and CPU render target
 uploads are written over in place. It did not stop the Shared flicker.
 
-0.5.1m (to be uploaded): Per draw by default again; four Shared tests on the GPU test row.
+0.5.1m (uploaded): Per draw by default again; four Shared tests on the GPU test row. Alec's
+results: wait, both and rebind stopped the Shared flicker, new cache did not.
+
+0.5.1n (to be uploaded): a full barrier before clears (the one GPU write with no wait before it).
 
 ## Next step
 
-Alec's 0.5.1m session at the title screen: Texture bindings Shared (flicker), then each GPU test
-"Shared: ..." choice for about 10 s, noting which stop the flicker, then GPU test Off and Texture
-bindings Per draw. Fix from what stops it: wait (a missing barrier somewhere), new cache (stale
-descriptor or image cache; put back the per-write invalidate), rebind (the bind itself does
-something the shared path lacks). If none stops it, the shared slots' contents are wrong: check the
-handles and the slot ring against the descriptors per draw. Never make Shared the default again
-without the title screen and text boxes checked.
+Alec's 0.5.1n session: Texture bindings Shared with GPU test Off at the title screen (flicker
+gone?), text boxes, the old slow spots (speed with Shared). If clean, make Shared the default. If
+it still flickers, the missing wait is elsewhere: "Shared: wait" stops it, so look for writes
+between draws (render target switches, draws into a target sampled by earlier draws) and time the
+remaining choices against the receipt's menu lines. Never make Shared the default again without the
+title screen and text boxes checked.
 
 ## Touch menus: what other ports do (researched Dec 2026)
 
