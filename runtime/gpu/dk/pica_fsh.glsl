@@ -28,6 +28,15 @@ layout (std140, binding = 1) uniform FragmentState {
 // CPU can check them against the textures it meant.
 layout (std430, binding = 0) buffer Probe { uint probe[]; };
 layout (std140, binding = 3) uniform ProbeId { uvec4 pid; };
+// four texels at the quarter points, folded into one word: the image's content, more than its middle
+uint probe_hash(sampler2D t, ivec2 s) {
+    ivec2 q = s / 4;
+    uint a = packUnorm4x8(texelFetch(t, q, 0));
+    uint c = packUnorm4x8(texelFetch(t, s - q - ivec2(1), 0));
+    uint d = packUnorm4x8(texelFetch(t, ivec2(q.x, s.y - q.y - 1), 0));
+    uint e = packUnorm4x8(texelFetch(t, ivec2(s.x - q.x - 1, q.y), 0));
+    return a ^ ((c << 7) | (c >> 25)) ^ ((d << 13) | (d >> 19)) ^ ((e << 21) | (e >> 11));
+}
 #endif
 
 // The register's word: the uvec4 by index, then the component by plain choices. No array in this
@@ -242,19 +251,23 @@ bool alpha_ok(uint f, float a, float ref) {
 void main() {
 #ifdef PROBE
     if (pid.x < 4096u) {
-        uint b = pid.x * 8u;
+        uint b = pid.x * 16u;
         ivec2 s0 = textureSize(tex0, 0);
         ivec2 s1 = textureSize(tex1, 0);
         ivec2 s2 = textureSize(tex2, 0);
         ivec2 s3 = textureSize(luts, 0);
         probe[b + 0u] = (uint(s0.x) << 16) | uint(s0.y);
         probe[b + 1u] = packUnorm4x8(texelFetch(tex0, s0 / 2, 0));
-        probe[b + 2u] = (uint(s1.x) << 16) | uint(s1.y);
-        probe[b + 3u] = packUnorm4x8(texelFetch(tex1, s1 / 2, 0));
-        probe[b + 4u] = (uint(s2.x) << 16) | uint(s2.y);
-        probe[b + 5u] = packUnorm4x8(texelFetch(tex2, s2 / 2, 0));
-        probe[b + 6u] = (uint(s3.x) << 16) | uint(s3.y);
-        probe[b + 7u] = pid.x + 1u;
+        probe[b + 2u] = probe_hash(tex0, s0);
+        probe[b + 3u] = (uint(s1.x) << 16) | uint(s1.y);
+        probe[b + 4u] = packUnorm4x8(texelFetch(tex1, s1 / 2, 0));
+        probe[b + 5u] = probe_hash(tex1, s1);
+        probe[b + 6u] = (uint(s2.x) << 16) | uint(s2.y);
+        probe[b + 7u] = packUnorm4x8(texelFetch(tex2, s2 / 2, 0));
+        probe[b + 8u] = probe_hash(tex2, s2);
+        probe[b + 9u] = (uint(s3.x) << 16) | uint(s3.y);
+        atomicAdd(probe[b + 14u], 1u);   // the draw's fragments
+        probe[b + 15u] = pid.x + 1u;     // the draw ran its pixel shader
     }
 #endif
     prim = clamp(v_color, 0.0, 1.0);

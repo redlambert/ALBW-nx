@@ -2,6 +2,18 @@
 
 Newest first.
 
+## 2026-12-17: 0.5.1q, the probe rebuilt (run020)
+
+- run020 (0.5.1p): still flickers. The probe ran during the flicker and logged 0 wrong, because its
+  pictures ended only at top-screen latches (0 to 1.4 a second at the pause screen): the bottom
+  screen's frames went unchecked. A design flaw, not a clean result
+- The capture: in flicker frames UI pieces show the top screen's gameplay picture, and text is cut
+- 0.5.1q's probe: both screens' latches (and its own boundary after 100 ms with no swap), fragment
+  counts per draw, a 4-texel content hash, content versions, overwrite checks for slots, vertex,
+  index and program bytes, a self-test with planted errors, an address map with overlaps, and a
+  timeline file of the pictures with findings. Shaders built with a native uam: pica_fsh.dksh is
+  byte-identical to before
+
 ## 2026-12-17: 0.5.1p, Shared as in MSR-nx (run018, run019, pause menu capture)
 
 - run018, run019: the checker saw no image clashes; GPU sync Safe and Graphics thread Off did not

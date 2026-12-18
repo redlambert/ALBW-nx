@@ -75,6 +75,10 @@ static unsigned g_hz_draw_n;   // draws this frame
 // 0.5.1p: the draw probe (see probe_draw)
 static volatile int g_probe_on;
 static DkShader g_fsh_probe;
+static unsigned g_probe_pic;   // the probe's picture number
+static DkGpuAddr g_program_addr;   // the vertex program copy in the dynamic area (declared here for the probe)
+enum { PEV_READ, PEV_WRITE, PEV_BARRIER, PEV_BIND, PEV_IDLE, PEV_SUBMIT, PEV_PRESENT, PEV_PIC, PEV_DRAW };
+static void probe_event(u16 type, u16 sub, const void* a, u32 x);
 #define dkCmdBufBarrier(c, m, i) hz_barrier((c), (m), (i))
 #define dkCmdBufBindImageDescriptorSet(c, a, n) (hz_bind_set(c), (dkCmdBufBindImageDescriptorSet)((c), (a), (n)))
 #define dkQueueWaitIdle(q) (hz_idle(), (dkQueueWaitIdle)(q))
@@ -1359,6 +1363,10 @@ typedef struct {
     u64 rd_key, wr_key;      // for draws: the pixel shader key
     unsigned touch_e;        // in the touched list for this stretch
     unsigned gen;            // 0.5.1p: moves whenever the image is set up again (the probe's reference)
+    unsigned cgen;           // 0.5.1p: moves whenever anything writes the image (its content version)
+    u8 last_wkind;           // 0.5.1p: what wrote it last (HZ_*), and in which probe picture
+    unsigned last_wpic;
+    u8 probe_seen;           // 0.5.1p: a draw sampled it during the probe (the address map)
 } HzImg;
 #define HZ_TAB 4096
 static HzImg g_hz[HZ_TAB];
@@ -1395,11 +1403,12 @@ static void hz_new_stretch(void) {
     g_hz_touched_n = 0;
 }
 static void hz_barrier(DkCmdBuf c, DkBarrier m, uint32_t inv) {
+    if (c == g_cmd && g_probe_on) probe_event(PEV_BARRIER, (u16)m, 0, inv);
     if (c == g_cmd && m != DkBarrier_None) hz_new_stretch();
     (dkCmdBufBarrier)(c, m, inv);
 }
-static void hz_bind_set(DkCmdBuf c) { if (c == g_cmd) g_hz_b++; }
-static void hz_idle(void) { hz_new_stretch(); }
+static void hz_bind_set(DkCmdBuf c) { if (c == g_cmd) { g_hz_b++; if (g_probe_on) probe_event(PEV_BIND, 0, 0, 0); } }
+static void hz_idle(void) { hz_new_stretch(); if (g_probe_on) probe_event(PEV_IDLE, 0, 0, 0); }
 static void hz_name(const DkImage* img, char* out, size_t n) {
     for (int k = 0; k < MAX_SURF; k++)
         if (img == &g_surf[k].img) {
@@ -1431,6 +1440,8 @@ static void hz_access(const DkImage* img, int write, int kind, u32 tgt, u32 dn, 
     HzImg* me = hz_find(img, 1);
     if (!me) return;
     g_hz_accesses++;
+    if (g_probe_on) probe_event(write ? PEV_WRITE : PEV_READ, (u16)kind, img, tgt);
+    if (write) { me->cgen++; me->last_wkind = (u8)kind; me->last_wpic = g_probe_pic; }
     if (me->touch_e != g_hz_e) {
         if (g_hz_touched_n < 512) { me->touch_e = g_hz_e; g_hz_touched[g_hz_touched_n++] = me; }
         else g_hz_full++;
@@ -1503,194 +1514,508 @@ void dkr_hz_report(void) {
 }
 
 // ---- 0.5.1p: the draw probe --------------------------------------------------------------------
-// GPU test "Draw probe" (starts as the port menu closes, runs about 5 s). Every draw uses
-// pica_fsh_probe: the general fragment shader plus a few lines that write, for the draw, the size
-// and middle texel of each texture the GPU actually sampled and a mark that it colored pixels
-// (pica_fsh.glsl, PROBE). The normal shaders are untouched. Pictures alternate Per draw and Shared,
-// starting with Per draw. Per draw never flickers, so its pictures say what each texture looks like
-// (by image and its setup count, HzImg.gen). Each Shared draw's sampled textures are checked against
-// that; a wrong one is logged with the draw, its slots, what it got instead and which draw of the
-// picture meant that texture. After each picture the GPU goes idle and every Shared draw's slots
-// are read back and compared with what was written for it. Per draw pictures are checked the same
-// way against the earlier ones, so the method's own error rate is in the log too.
+// GPU test "Draw probe" (starts as the port menu closes; at least 10 s and 30 Shared pictures, at
+// most 20 s). Every draw uses pica_fsh_probe: the general fragment shader plus a few lines that
+// write, for the draw, the size, middle texel and four quarter texels of each texture it actually
+// sampled, how many fragments it ran, and a mark that it ran at all (pica_fsh.glsl, PROBE). The
+// normal shaders are untouched. A picture is the work between two screen latches of either screen.
+// Pictures go in turns of three: Per draw, then Shared. Per draw never flickers, so its pictures
+// say what each texture looks like and how many fragments each draw makes. Checked for each
+// Shared draw:
+//   - wrong image: a sampled size differs from what Per draw saw for that image
+//   - wrong pixels: the content differs from Per draw's at the same content version, or from the
+//     last Per draw content of a texture that Per draw always saw the same (static textures)
+//   - missing or cut: far fewer fragments than the same draw (same shader, textures, target, vertex
+//     count and vertex bytes) made in Per draw pictures
+//   - overwritten: after the GPU is idle, the draw's slots, vertex bytes, index bytes and vertex
+//     program copy are hashed again and compared with what was written for it
+// The probe tests itself: in its first Shared pictures it points some draws at another draw's
+// texture slot and skips some draws, and reports how many of those it caught. Per draw pictures
+// are checked the same way, so the method's own error rate is in the log. Also logged: what
+// wrote each flagged texture last and when, draws whose target the port redirected (eye reuse),
+// an address map of the textures sampled, the targets and the screen buffers with their overlaps,
+// and a timeline of every GPU step of the first pictures with findings (probe_timeline.txt).
 #define PROBE_DRAWS 4096
-#define PROBE_TIME_NS 5000000000ull
-#define PROBE_REF_N 4096
+#define PROBE_STRIDE 16
+#define PROBE_MIN_NS 10000000000ull
+#define PROBE_MAX_NS 20000000000ull
+#define PROBE_MIN_SHARED 30
+#define PROBE_TURN 3
+#define PROBE_PLANT_PICS 6     // Shared pictures with planted errors
+#define PROBE_REF_N 8192
+#define PROBE_SIG_N 8192
+#define PROBE_EV_N 32768
+#define PROBE_DETAIL_MAX 80
 typedef struct {
-    u32 tgt, tc;
+    u32 tgt, cva, tc, n;
     u64 fk;
     const DkImage* tex[4];
-    unsigned gen[4];
+    const DkImage* target;
+    unsigned gen[4], cgen[4];
     u32 islot[4], sslot[4];
-    u64 dh[4];   // Shared: a hash of the image descriptor written in each slot
+    u64 dh[4];                 // Shared: hash of the image descriptor written in each slot
+    u32 voff, vbytes, ioff, ibytes, poff;
+    u64 vh, ih, ph;            // hashes of the vertex bytes, index bytes, vertex program copy at record
+    u64 sig;                   // the draw's identity across pictures
+    const DkImage* planted;    // planted wrong texture on unit 0 (self-test)
+    u8 planted_skip;           // planted skipped draw (self-test)
+    u32 ev;                    // its index in the event ring
 } ProbeDraw;
-typedef struct { const DkImage* img; unsigned gen; u32 size, texel, seen; u8 texel_varies, used; } ProbeRef;
+typedef struct { const DkImage* img; unsigned gen, cgen; u32 size, center, hash, seen; u8 varies, used, kind; } ProbeRef;
+typedef struct { u64 sig; u32 min_frag, max_frag, seen; } ProbeSig;
+typedef struct { u32 pic; u16 type, sub; u32 draw; u32 x; const void* a; } ProbeEvent;
 static DkMemBlock g_probe_mem;
 static u32* g_probe_cpu;
 static DkGpuAddr g_probe_gpu;
 static volatile int g_probe_req;
-static int g_probe_phase, g_probe_saved_shared, g_probe_frames;   // phase 0: a Per draw picture, 1: Shared
-static u64 g_probe_t0;
+static int g_probe_mode, g_probe_saved_shared, g_probe_turn_left;   // mode 0 Per draw, 1 Shared
+static unsigned g_probe_shared_pics;
+static u64 g_probe_t0, g_probe_pic_t0;
+static unsigned g_probe_forced;   // pictures the probe ended itself (no screen swap for 100 ms, or the draw limit near)
 static ProbeDraw g_pd[PROBE_DRAWS];
 static u32 g_pd_n, g_pd_over;
-static ProbeRef g_pref[PROBE_REF_N];
-static unsigned g_probe_logged, g_probe_tot[2][4];   // [per draw, shared][pictures, draws checked, wrong, slots changed]
-static ProbeRef* probe_ref(const DkImage* img, unsigned gen, int add) {
-    u32 h = (u32)((((uintptr_t)img >> 4) ^ gen * 0x9E3779B9u) * 2654435761u) % PROBE_REF_N;
+static ProbeRef g_pref[PROBE_REF_N];      // by (image, setup, content version)
+static ProbeRef g_pref_last[PROBE_REF_N]; // by (image, setup): the last Per draw content, and whether it ever changed
+static ProbeSig g_psig[PROBE_SIG_N];
+static ProbeEvent g_pev[PROBE_EV_N];
+static u32 g_pev_n;                       // events written (the ring wraps)
+static unsigned g_probe_detail, g_probe_timelines;
+static char g_probe_dir[128];
+static const DkImage* g_probe_prev_tex0;
+static u32 g_probe_prev_islot0;
+static const DkImage* g_probe_plant_img;
+static int g_probe_plant_skip_next;
+static u64 g_probe_prog_hash;
+static u32 g_probe_prog_off = ~0u;
+// totals: [0] Per draw, [1] Shared
+static struct {
+    unsigned pics, draws, ran, units, size_checked, content_checked, content_static, uncheckable_novers, uncheckable_varies;
+    unsigned wrong_image, wrong_pixels, wrong_static, missing, cut, frag_checked, overwritten_slot, overwritten_vtx, overwritten_idx, overwritten_prog, redirected;
+} g_pt[2];
+static struct { unsigned img_total, img_caught, img_same_look, img_no_pixels, img_unchecked, skip_total, skip_caught, skip_unchecked; } g_pplant;
+static unsigned g_unchk_by_kind[5];       // uncheckable content by the image's last writer (HZ_*, 4 none)
+
+
+static void probe_event(u16 type, u16 sub, const void* a, u32 x) {
+    u32 i = __atomic_fetch_add(&g_pev_n, 1, __ATOMIC_RELAXED) % PROBE_EV_N;
+    ProbeEvent* e = &g_pev[i];
+    e->pic = g_probe_pic;
+    e->type = type;
+    e->sub = sub;
+    e->draw = g_pd_n;
+    e->x = x;
+    e->a = a;
+}
+static unsigned hz_gen(const DkImage* img) { HzImg* e = img ? hz_find(img, 0) : 0; return e ? e->gen : 0; }
+static unsigned hz_cgen(const DkImage* img) { HzImg* e = img ? hz_find(img, 0) : 0; return e ? e->cgen : 0; }
+static ProbeRef* probe_ref_in(ProbeRef* tab, const DkImage* img, unsigned gen, unsigned cgen, int add) {
+    u32 h = (u32)((((uintptr_t)img >> 4) ^ gen * 0x9E3779B9u ^ cgen * 0x85EBCA6Bu) * 2654435761u) % PROBE_REF_N;
     for (u32 k = 0; k < PROBE_REF_N; k++, h = (h + 1) % PROBE_REF_N) {
-        ProbeRef* e = &g_pref[h];
-        if (e->used && e->img == img && e->gen == gen) return e;
+        ProbeRef* e = &tab[h];
+        if (e->used && e->img == img && e->gen == gen && e->cgen == cgen) return e;
         if (!e->used) {
             if (!add) return 0;
             memset(e, 0, sizeof *e);
             e->used = 1;
             e->img = img;
             e->gen = gen;
+            e->cgen = cgen;
             return e;
         }
     }
     return 0;
 }
-static unsigned hz_gen(const DkImage* img) {
+static ProbeSig* probe_sig(u64 sig, int add) {
+    u32 h = (u32)(sig % PROBE_SIG_N);
+    for (u32 k = 0; k < PROBE_SIG_N; k++, h = (h + 1) % PROBE_SIG_N) {
+        ProbeSig* e = &g_psig[h];
+        if (e->seen && e->sig == sig) return e;
+        if (!e->seen) {
+            if (!add) return 0;
+            e->sig = sig;
+            e->min_frag = ~0u;
+            e->max_frag = 0;
+            return e;
+        }
+    }
+    return 0;
+}
+static const char* k_hz_wname[5] = {"a draw (render target)", "a clear", "an upload copy", "a VRAM job (decode or copy)", "nothing seen"};
+static void probe_img_desc(const DkImage* img, char* out, size_t n) {
+    char a[96];
+    hz_name(img, a, sizeof a);
     HzImg* e = img ? hz_find(img, 0) : 0;
-    return e ? e->gen : 0;
+    if (e && e->cgen) snprintf(out, n, "%s, last written by %s in picture %u (content version %u)", a, k_hz_wname[e->last_wkind < 4 ? e->last_wkind : 4], e->last_wpic, e->cgen);
+    else snprintf(out, n, "%s, never written since the probe's checker saw it", a);
+}
+
+// Unit 0's handle may be planted with the previous draw's texture slot (self-test). Shared only.
+static void probe_plant(DkResHandle th[4], DkImage* const tex[3], const u32* islot, const u32* sslot, u32 tc) {
+    if (!(tc & 1) || !tex[0]) return;
+    int planting = g_probe_mode == 1 && g_probe_shared_pics < PROBE_PLANT_PICS;
+    if (planting && g_probe_prev_tex0 && g_probe_prev_tex0 != tex[0] && g_pd_n % 23 == 5) {
+        th[0] = dkMakeTextureHandle(g_probe_prev_islot0, sslot[0]);
+        g_probe_plant_img = g_probe_prev_tex0;
+    }
+    if (planting && g_pd_n % 31 == 11) g_probe_plant_skip_next = 1;
+    g_probe_prev_tex0 = tex[0];
+    g_probe_prev_islot0 = islot[0];
 }
 // Called by every draw while the probe runs, just before the draw command: the draw's number for
-// the shader, the probe buffer, and what the draw means to sample.
-static void probe_draw(DkImage* const tex[3], u32 tc, u32 tgt, u64 fk, const u32* islot, const u32* sslot, const DkImageDescriptor* idesc) {
+// the shader, the probe buffer, and what the draw means to do. Returns 1 to skip the draw (self-test).
+static int probe_draw(DkImage* const tex[3], u32 tc, u32 tgt, u32 cva, const DkImage* target, u64 fk, u32 n,
+                      const u32* islot, const u32* sslot, const DkImageDescriptor* idesc,
+                      u32 voff, u32 vbytes, u32 ioff, u32 ibytes) {
     u32 id[4] = {g_pd_n < PROBE_DRAWS ? g_pd_n : 0xFFFFFFFFu, 0, 0, 0};
     DkGpuAddr pu = dkMemBlockGetGpuAddr(g_ubo) + 0x1200;   // after the kernels' and the main thread's
     dkCmdBufPushConstants(g_cmd, pu, 256, 0, 16, id);
     DkBufExtents pb = {pu, 256};
     dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 3, &pb, 1);
-    DkBufExtents ps = {g_probe_gpu, PROBE_DRAWS * 8 * 4};
+    DkBufExtents ps = {g_probe_gpu, PROBE_DRAWS * PROBE_STRIDE * 4};
     dkCmdBufBindStorageBuffers(g_cmd, DkStage_Fragment, 0, &ps, 1);
-    if (g_pd_n >= PROBE_DRAWS) { g_pd_over++; return; }
+    if (g_pd_n >= PROBE_DRAWS) { g_pd_over++; g_probe_plant_img = 0; g_probe_plant_skip_next = 0; return 0; }
+    probe_event(PEV_DRAW, (u16)tc, target, tgt);
     ProbeDraw* d = &g_pd[g_pd_n++];
     memset(d, 0, sizeof *d);
+    d->ev = g_pev_n - 1;
     d->tgt = tgt;
+    d->cva = cva;
     d->tc = tc;
+    d->n = n;
     d->fk = fk;
+    d->target = target;
     for (int u = 0; u < 4; u++) {
         d->tex[u] = u < 3 ? tex[u] : &g_lut_img;
-        if (!d->tex[u] && u < 3) d->tex[u] = &g_lut_img;   // the draw binds the light tables for a disabled unit
+        if (!d->tex[u]) d->tex[u] = &g_lut_img;   // the draw binds the light tables for a disabled unit
         d->gen[u] = hz_gen(d->tex[u]);
+        d->cgen[u] = hz_cgen(d->tex[u]);
+        HzImg* hz = hz_find(d->tex[u], 0);
+        if (hz && (u == 3 || ((tc >> u) & 1))) hz->probe_seen = 1;
         if (islot) {
             d->islot[u] = islot[u];
             d->sslot[u] = sslot[u];
             d->dh[u] = hash_bytes(&idesc[u], sizeof idesc[u]);
         }
     }
+    d->voff = voff; d->vbytes = vbytes; d->ioff = ioff; d->ibytes = ibytes;
+    d->vh = vbytes ? hash_bytes(g_dyn_cpu + voff, vbytes) : 0;
+    d->ih = ibytes ? hash_bytes(g_dyn_cpu + ioff, ibytes) : 0;
+    d->poff = (u32)(g_program_addr - g_dyn_gpu);
+    if (d->poff != g_probe_prog_off) { g_probe_prog_off = d->poff; g_probe_prog_hash = hash_bytes(g_dyn_cpu + d->poff, (4096 + 128) * 4); }
+    d->ph = g_probe_prog_hash;
+    struct { u64 fk; const void* t[3]; unsigned g[3]; u32 tgt, n, tc; u64 vh; } sg;
+    memset(&sg, 0, sizeof sg);
+    sg.fk = fk; sg.tgt = tgt; sg.n = n; sg.tc = tc; sg.vh = d->vh;
+    for (int u = 0; u < 3; u++) { sg.t[u] = d->tex[u]; sg.g[u] = d->gen[u]; }
+    d->sig = hash_bytes(&sg, sizeof sg);
+    d->planted = g_probe_plant_img;
+    g_probe_plant_img = 0;
+    d->planted_skip = (u8)g_probe_plant_skip_next;
+    g_probe_plant_skip_next = 0;
+    return d->planted_skip;
 }
 static int probe_unit_on(const ProbeDraw* d, int u) { return u == 3 || ((d->tc >> u) & 1); }
+static void probe_timeline(unsigned pic, const char* why) {
+    if (!g_probe_dir[0] || g_probe_timelines >= 3) return;
+    char path[192];
+    snprintf(path, sizeof path, "%s/probe_timeline.txt", g_probe_dir);
+    FILE* f = fopen(path, "a");
+    if (!f) return;
+    g_probe_timelines++;
+    fprintf(f, "==== picture %u (%s): %s\n", pic, g_probe_mode ? "Shared" : "Per draw", why);
+    static const char* tn[] = {"reads", "writes", "barrier", "binds a descriptor set", "GPU idle (CPU waited)", "submit", "present", "picture", "draw"};
+    static const char* kn[] = {"draw", "clear", "copy", "VRAM job"};
+    u32 total = g_pev_n, first = total > PROBE_EV_N ? total - PROBE_EV_N : 0;
+    for (u32 i = first; i < total; i++) {
+        ProbeEvent* e = &g_pev[i % PROBE_EV_N];
+        if (e->pic != pic) continue;
+        char a[96] = "";
+        if ((e->type == PEV_READ || e->type == PEV_WRITE || e->type == PEV_DRAW) && e->a) hz_name((const DkImage*)e->a, a, sizeof a);
+        if (e->type == PEV_READ || e->type == PEV_WRITE)
+            fprintf(f, "%6u  after %4u draws  %s %s %s (target %08X)\n", i, e->draw, kn[e->sub < 4 ? e->sub : 0], tn[e->type], a, e->x);
+        else if (e->type == PEV_DRAW)
+            fprintf(f, "%6u  draw %4u  DRAW into %s (guest %08X), units on %X\n", i, e->draw - 1, a, e->x, e->sub);
+        else if (e->type == PEV_BARRIER)
+            fprintf(f, "%6u  after %4u draws  barrier mode %u, invalidate %X\n", i, e->draw, e->sub, e->x);
+        else if (e->type == PEV_PRESENT)
+            fprintf(f, "%6u  after %4u draws  present (main thread) reads screen %u at %08X\n", i, e->draw, e->sub, e->x);
+        else
+            fprintf(f, "%6u  after %4u draws  %s\n", i, e->draw, tn[e->type < 9 ? e->type : 0]);
+    }
+    fclose(f);
+}
 // The picture just recorded is done on the GPU (flush(1) before this): check it, learn from it.
-static void probe_picture(int shared) {
-    unsigned checked = 0, wrong = 0, changed = 0, pixels = 0;
+static void probe_picture(void) {
+    int shared = g_probe_mode;
+    unsigned pic_findings = 0, ran = 0;
+    char why[160] = "";
     for (u32 i = 0; i < g_pd_n; i++) {
         ProbeDraw* d = &g_pd[i];
-        const u32* g = g_probe_cpu + i * 8;
-        if (g[7] != i + 1) continue;   // colored no pixel: the shader never ran
-        pixels++;
-        if (shared) {
-            for (int u = 0; u < 4; u++) {
-                u64 now = hash_bytes(g_desc_cpu + (size_t)d->islot[u] * sizeof(DkImageDescriptor), sizeof(DkImageDescriptor));
-                if (now != d->dh[u]) {
-                    changed++;
-                    if (g_probe_logged < 60) {
-                        g_probe_logged++;
-                        char a[96];
-                        hz_name(d->tex[u], a, sizeof a);
-                        msr_receipt("probe: shared picture %u draw %u unit %d: slot %u was changed after it was written for %s",
-                                    g_probe_frames, i, u, d->islot[u], a);
+        const u32* g = g_probe_cpu + i * PROBE_STRIDE;
+        int did_run = g[15] == i + 1;
+        u32 frags = did_run ? g[14] : 0;
+        if (d->cva != d->tgt) g_pt[shared].redirected++;
+        // overwritten after it was written (the GPU is idle now; a change means the CPU wrote it again)
+        if (shared) for (int u = 0; u < 4; u++) {
+            u64 now = hash_bytes(g_desc_cpu + (size_t)d->islot[u] * sizeof(DkImageDescriptor), sizeof(DkImageDescriptor));
+            if (now != d->dh[u]) { g_pt[1].overwritten_slot++; pic_findings++; if (!why[0]) snprintf(why, sizeof why, "draw %u slot %u overwritten", i, d->islot[u]); }
+        }
+        if (d->vbytes && hash_bytes(g_dyn_cpu + d->voff, d->vbytes) != d->vh) { g_pt[shared].overwritten_vtx++; pic_findings++; if (!why[0]) snprintf(why, sizeof why, "draw %u vertex bytes overwritten", i); }
+        if (d->ibytes && hash_bytes(g_dyn_cpu + d->ioff, d->ibytes) != d->ih) { g_pt[shared].overwritten_idx++; pic_findings++; if (!why[0]) snprintf(why, sizeof why, "draw %u index bytes overwritten", i); }
+        if (i == 0 || d->poff != g_pd[i - 1].poff) {
+            if (hash_bytes(g_dyn_cpu + d->poff, (4096 + 128) * 4) != d->ph) { g_pt[shared].overwritten_prog++; pic_findings++; if (!why[0]) snprintf(why, sizeof why, "draw %u vertex program copy overwritten", i); }
+        }
+        // fragments: missing or cut against Per draw's view of the same draw
+        if (!shared) {
+            ProbeSig* ps = probe_sig(d->sig, 1);
+            if (ps) { ps->seen++; if (frags < ps->min_frag) ps->min_frag = frags; if (frags > ps->max_frag) ps->max_frag = frags; }
+        } else {
+            ProbeSig* ps = probe_sig(d->sig, 0);
+            if (ps && ps->min_frag != ~0u && ps->min_frag > 0) {
+                g_pt[1].frag_checked++;
+                int missing = frags == 0, cut = !missing && frags * 2 < ps->min_frag;
+                if (d->planted_skip) {
+                    g_pplant.skip_total++;
+                    if (missing) g_pplant.skip_caught++;
+                } else if (missing || cut) {
+                    if (missing) g_pt[1].missing++; else g_pt[1].cut++;
+                    pic_findings++;
+                    if (!why[0]) snprintf(why, sizeof why, "draw %u %s", i, missing ? "missing" : "cut");
+                    if (g_probe_detail < PROBE_DETAIL_MAX) {
+                        g_probe_detail++;
+                        char t[96];
+                        hz_name(d->target, t, sizeof t);
+                        msr_receipt("probe: shared picture %u draw %u into %s (pixel shader %016llX, %u vertices) %s: %u fragments, Per draw made %u to %u for the same draw",
+                                    g_probe_pic, i, t, (unsigned long long)d->fk, d->n, missing ? "MADE NO FRAGMENTS" : "CUT SHORT", frags, ps->min_frag, ps->max_frag);
                     }
                 }
-            }
+            } else if (d->planted_skip) { g_pplant.skip_total++; g_pplant.skip_unchecked++; }
         }
+        if (!did_run) continue;
+        ran++;
         for (int u = 0; u < 4; u++) {
             if (!probe_unit_on(d, u)) continue;
-            u32 size = g[u * 2], texel = u < 3 ? g[u * 2 + 1] : 0;
-            ProbeRef* ref = probe_ref(d->tex[u], d->gen[u], !shared);
-            if (!ref) continue;
-            if (!ref->size && !shared) { ref->size = size; ref->texel = texel; ref->seen = 1; continue; }   // first sight (Per draw)
-            if (!ref->size) continue;   // Shared: nothing to compare with yet
-            checked++;
-            // the texel counts once two Per draw sightings agreed and none differed (a render target's
-            // or an animated texture's content moves: then the size only)
-            int texel_ok = !ref->texel_varies && ref->seen >= 2 && u < 3;
-            int bad = size != ref->size || (texel_ok && texel != ref->texel);
-            if (!shared) {
-                if (size == ref->size && texel != ref->texel) ref->texel_varies = 1;
-                if (size == ref->size) { ref->seen++; bad = 0; }
+            g_pt[shared].units++;
+            u32 size = g[u * 3], center = u < 3 ? g[u * 3 + 1] : 0, hash = u < 3 ? g[u * 3 + 2] : 0;
+            if (u == 3) size = g[9];
+            int planted = u == 0 && d->planted;
+            ProbeRef* lr = probe_ref_in(g_pref_last, d->tex[u], d->gen[u], 0, !shared);   // by image and setup
+            ProbeRef* cr = probe_ref_in(g_pref, d->tex[u], d->gen[u], d->cgen[u], !shared); // by content version too
+            if (!shared) {   // learn
+                if (lr) {
+                    if (!lr->seen) { lr->size = size; lr->center = center; lr->hash = hash; }
+                    else if (lr->size == size && (lr->center != center || lr->hash != hash)) lr->varies = 1;
+                    if (lr->size == size) { lr->center = center; lr->hash = hash; }
+                    else if (g_probe_detail < PROBE_DETAIL_MAX) {   // Per draw disagreeing with itself: the method's error
+                        g_probe_detail++;
+                        g_pt[0].wrong_image++;
+                        char a[160];
+                        probe_img_desc(d->tex[u], a, sizeof a);
+                        msr_receipt("probe: per draw picture %u draw %u unit %d: %s sampled %ux%u, earlier %ux%u (Per draw disagreeing with itself)",
+                                    g_probe_pic, i, u, a, size >> 16, size & 0xFFFF, lr->size >> 16, lr->size & 0xFFFF);
+                    }
+                    lr->seen++;
+                }
+                if (cr) {
+                    if (!cr->seen) { cr->size = size; cr->center = center; cr->hash = hash; }
+                    else if (cr->size == size && (cr->center != center || cr->hash != hash)) { cr->varies = 1; g_pt[0].wrong_pixels++; }
+                    cr->seen++;
+                }
+                continue;
+            }
+            // check (Shared)
+            int bad_image = 0, bad_pixels = 0, bad_static = 0;
+            if (lr && lr->seen) { g_pt[1].size_checked++; bad_image = size != lr->size; }
+            if (!bad_image && u < 3) {
+                if (cr && cr->seen && !cr->varies) { g_pt[1].content_checked++; bad_pixels = center != cr->center || hash != cr->hash; }
+                else if (lr && lr->seen && !lr->varies && lr->seen >= 2) { g_pt[1].content_static++; bad_static = center != lr->center || hash != lr->hash; }
+                else {
+                    if (lr && lr->varies) g_pt[1].uncheckable_varies++; else g_pt[1].uncheckable_novers++;
+                    HzImg* hz = hz_find(d->tex[u], 0);
+                    g_unchk_by_kind[hz && hz->cgen ? (hz->last_wkind < 4 ? hz->last_wkind : 4) : 4]++;
+                }
+            }
+            int bad = bad_image || bad_pixels || bad_static;
+            if (planted) {
+                g_pplant.img_total++;
+                ProbeRef* pr = probe_ref_in(g_pref_last, d->planted, hz_gen(d->planted), 0, 0);
+                if (bad) g_pplant.img_caught++;
+                else if (pr && lr && pr->size == lr->size && pr->center == lr->center && pr->hash == lr->hash) g_pplant.img_same_look++;
+                else if (!lr || !lr->seen) g_pplant.img_unchecked++;
+                continue;
             }
             if (!bad) continue;
-            wrong++;
-            if (g_probe_logged >= 60) continue;
-            g_probe_logged++;
-            char a[96], b[96] = "no texture seen in a Per draw picture";
-            hz_name(d->tex[u], a, sizeof a);
+            if (bad_image) g_pt[1].wrong_image++; else if (bad_pixels) g_pt[1].wrong_pixels++; else g_pt[1].wrong_static++;
+            pic_findings++;
+            if (!why[0]) snprintf(why, sizeof why, "draw %u unit %d %s", i, u, bad_image ? "wrong image" : "wrong pixels");
+            if (g_probe_detail >= PROBE_DETAIL_MAX) continue;
+            g_probe_detail++;
+            char a[192], b[192] = "no image Per draw saw", t[96];
+            probe_img_desc(d->tex[u], a, sizeof a);
+            hz_name(d->target, t, sizeof t);
             const DkImage* got = 0;
-            for (u32 k = 0; k < PROBE_REF_N; k++) {
+            for (u32 k = 0; k < PROBE_REF_N && !got; k++) {   // which image looks like what it got
+                ProbeRef* e = &g_pref_last[k];
+                if (e->used && e->img != d->tex[u] && e->size == size && (u == 3 || (e->center == center && e->hash == hash))) got = e->img;
+            }
+            for (u32 k = 0; k < PROBE_REF_N && !got; k++) {
                 ProbeRef* e = &g_pref[k];
-                if (e->used && e->size == size && (e->texel_varies || u == 3 || e->texel == texel) && e->img != d->tex[u]) { got = e->img; break; }
+                if (e->used && e->img != d->tex[u] && e->size == size && e->center == center && e->hash == hash) got = e->img;
             }
             int from = -1;
             if (got) {
-                hz_name(got, b, sizeof b);
+                probe_img_desc(got, b, sizeof b);
                 for (int j = (int)i - 1; j >= 0 && from < 0; j--)
                     for (int v = 0; v < 4; v++) if (g_pd[j].tex[v] == got) { from = j; break; }
             }
-            msr_receipt("probe: %s picture %u draw %u into %08X (pixel shader %016llX) unit %d meant %s (%ux%u, texel %08X) but sampled %ux%u texel %08X: looks like %s",
-                        shared ? "shared" : "per draw", g_probe_frames, i, d->tgt, (unsigned long long)d->fk, u, a,
-                        ref->size >> 16, ref->size & 0xFFFF, ref->texel, size >> 16, size & 0xFFFF, texel, b);
-            if (from >= 0) msr_receipt("probe:   that texture was meant by draw %d of this picture (%u draws before); slots of this draw %u %u %u %u, samplers %u %u %u %u",
-                                       from, i - (u32)from, d->islot[0], d->islot[1], d->islot[2], d->islot[3], d->sslot[0], d->sslot[1], d->sslot[2], d->sslot[3]);
+            ProbeRef* ref = cr && cr->seen ? cr : lr;
+            msr_receipt("probe: shared picture %u draw %u into %s (pixel shader %016llX)%s unit %d: %s. Meant %s; Per draw saw %ux%u %08X/%08X; sampled %ux%u %08X/%08X",
+                        g_probe_pic, i, t, (unsigned long long)d->fk, d->cva != d->tgt ? " (target redirected)" : "", u,
+                        bad_image ? "WRONG IMAGE" : bad_pixels ? "WRONG PIXELS (same content version)" : "WRONG PIXELS (texture Per draw always saw the same)",
+                        a, ref ? ref->size >> 16 : 0, ref ? ref->size & 0xFFFF : 0, ref ? ref->center : 0, ref ? ref->hash : 0,
+                        size >> 16, size & 0xFFFF, center, hash);
+            msr_receipt("probe:   looks like %s%s; this draw's slots %u %u %u %u, samplers %u %u %u %u",
+                        b, from >= 0 ? " (meant by an earlier draw of this picture)" : "",
+                        d->islot[0], d->islot[1], d->islot[2], d->islot[3], d->sslot[0], d->sslot[1], d->sslot[2], d->sslot[3]);
+            if (from >= 0) msr_receipt("probe:   that draw was %d, %u draws before", from, i - (u32)from);
         }
     }
-    unsigned* t = g_probe_tot[shared];
-    t[0]++; t[1] += checked; t[2] += wrong; t[3] += changed;
-    msr_receipt("probe: %s picture %u: %u draws (%u past the limit), %u colored pixels, %u textures checked, %u wrong, %u slots changed",
-                shared ? "shared  " : "per draw", g_probe_frames, g_pd_n, g_pd_over, pixels, checked, wrong, changed);
+    g_pt[shared].pics++;
+    g_pt[shared].draws += g_pd_n;
+    g_pt[shared].ran += ran;
+    if (shared) g_probe_shared_pics++;
+    if (pic_findings) probe_timeline(g_probe_pic, why);
+    if (pic_findings || g_probe_pic % 30 == 0)
+        msr_receipt("probe: picture %u (%s): %u draws (%u past the limit), %u ran pixels, %u findings%s%s",
+                    g_probe_pic, shared ? "Shared" : "Per draw", g_pd_n, g_pd_over, ran, pic_findings, why[0] ? ", first: " : "", why);
 }
 static void probe_begin_picture(void) {
-    memset(g_probe_cpu, 0, PROBE_DRAWS * 8 * 4);   // the GPU is idle (flush(1) before)
+    memset(g_probe_cpu, 0, PROBE_DRAWS * PROBE_STRIDE * 4);   // the GPU is idle (flush(1) before)
     g_pd_n = 0;
     g_pd_over = 0;
-    g_desc_shared = g_probe_phase;
+    g_probe_prev_tex0 = 0;
+    g_probe_prog_off = ~0u;
+    g_desc_shared = g_probe_mode;
     g_x.valid = 0;
     g_desc_bound = 0;
+    probe_event(PEV_PIC, (u16)g_probe_mode, 0, g_probe_pic);
+    g_probe_pic_t0 = msr_now_ns();
 }
-// At each top-screen picture (dkr_latch, the graphics thread).
-static void probe_frame(void) {
+static u32 probe_tex_bytes(u32 fmt, u32 w, u32 h) {
+    static const u8 bits[16] = {32, 24, 16, 16, 16, 16, 16, 8, 8, 8, 4, 4, 4, 8, 0, 0};
+    return (u32)((u64)w * h * bits[fmt & 15] / 8);
+}
+// os/hle_hid_gsp.c's screen buffers (declared once here for the probe and the eye reuse below)
+typedef struct { u32 left, right, stride, format; unsigned swaps; } MsrFramebuffer;
+extern MsrFramebuffer msr_fb[2];
+static void probe_address_map(void) {
+    typedef struct { u32 a, b; char name[80]; } Range;
+    static Range rs[MAX_TEX + MAX_SURF + 4];
+    unsigned n = 0, ntex = 0, nsurf = 0;
+    for (int k = 0; k < 2; k++) {
+        u32 rows = k ? 320 : 400, bytes = msr_fb[k].stride * rows;
+        if (msr_fb[k].left) { rs[n].a = msr_fb[k].left; rs[n].b = msr_fb[k].left + bytes; snprintf(rs[n].name, sizeof rs[n].name, "%s screen buffer (left)", k ? "bottom" : "top"); n++; }
+        if (msr_fb[k].right && msr_fb[k].right != msr_fb[k].left) { rs[n].a = msr_fb[k].right; rs[n].b = msr_fb[k].right + bytes; snprintf(rs[n].name, sizeof rs[n].name, "%s screen buffer (right)", k ? "bottom" : "top"); n++; }
+    }
+    for (int k = 0; k < MAX_SURF; k++) {
+        Surf* sf = &g_surf[k];
+        if (!sf->used || !sf->bytes) continue;
+        rs[n].a = sf->addr; rs[n].b = sf->addr + sf->bytes;
+        snprintf(rs[n].name, sizeof rs[n].name, "%s target %08X %ux%u", sf->depth ? "depth" : "render", sf->addr, sf->w, sf->h);
+        n++; nsurf++;
+    }
+    unsigned nfixed = n;
+    for (int k = 0; k < MAX_TEX; k++) {
+        Tex* t = &g_tex[k];
+        if (!t->used || !t->w) continue;
+        HzImg* hz = hz_find(&t->img, 0);
+        if (!hz || !hz->probe_seen) continue;
+        rs[n].a = t->addr; rs[n].b = t->addr + probe_tex_bytes(t->fmt, t->w, t->h);
+        snprintf(rs[n].name, sizeof rs[n].name, "texture %08X %ux%u format %u", t->addr, t->w, t->h, t->fmt);
+        n++; ntex++;
+    }
+    msr_receipt("probe: address map: %u screen buffers, %u targets, %u textures sampled during the probe", nfixed - nsurf, nsurf, ntex);
+    for (unsigned k = 0; k < nfixed - nsurf; k++) msr_receipt("probe:   %s at %08X to %08X", rs[k].name, rs[k].a, rs[k].b);
+    unsigned overlaps = 0;
+    for (unsigned i = 0; i < n; i++)
+        for (unsigned j = i + 1; j < n; j++) {
+            if (i >= nfixed && j >= nfixed) continue;   // texture against texture: not a finding
+            if (rs[i].a < rs[j].b && rs[j].a < rs[i].b) {
+                overlaps++;
+                if (overlaps <= 40) msr_receipt("probe:   OVERLAP: %s [%08X, %08X) and %s [%08X, %08X)", rs[i].name, rs[i].a, rs[i].b, rs[j].name, rs[j].a, rs[j].b);
+            }
+        }
+    msr_receipt("probe: address map: %u overlaps (screen buffers and targets with each other and with the sampled textures)", overlaps);
+}
+static void probe_report(void) {
+    for (int m = 0; m < 2; m++) {
+        __typeof__(g_pt[0])* t = &g_pt[m];
+        msr_receipt("probe: %s: %u pictures, %u draws, %u ran pixels, %u texture units; sizes checked %u, content checked %u (same version) + %u (static texture), not checkable %u (no Per draw view of that version) + %u (content moves)",
+                    m ? "SHARED  " : "PER DRAW", t->pics, t->draws, t->ran, t->units, t->size_checked, t->content_checked, t->content_static, t->uncheckable_novers, t->uncheckable_varies);
+        msr_receipt("probe: %s: wrong image %u, wrong pixels %u (same version) + %u (static), draws missing %u, cut short %u (of %u compared), overwritten slots %u, vertex bytes %u, index bytes %u, vertex program %u, redirected targets %u",
+                    m ? "SHARED  " : "PER DRAW", t->wrong_image, t->wrong_pixels, t->wrong_static, t->missing, t->cut, t->frag_checked,
+                    t->overwritten_slot, t->overwritten_vtx, t->overwritten_idx, t->overwritten_prog, t->redirected);
+    }
+    msr_receipt("probe: not checkable by last writer: draw %u, clear %u, upload %u, VRAM job %u, none seen %u",
+                g_unchk_by_kind[0], g_unchk_by_kind[1], g_unchk_by_kind[2], g_unchk_by_kind[3], g_unchk_by_kind[4]);
+    msr_receipt("probe: SELF-TEST: planted wrong textures %u: caught %u, looked the same as the right one %u, not checkable %u; planted skipped draws %u: caught %u, not checkable %u",
+                g_pplant.img_total, g_pplant.img_caught, g_pplant.img_same_look, g_pplant.img_unchecked, g_pplant.skip_total, g_pplant.skip_caught, g_pplant.skip_unchecked);
+    probe_address_map();
+}
+static void probe_frame(int screen);
+// At the start of every draw (nothing of it recorded yet, so a flush is safe): end the picture here
+// when no screen swapped for 100 ms or the draw limit is near, so a scene where the game stops
+// swapping (a still pause screen) neither stalls the probe nor overflows it.
+static void probe_safe_point(void) {
+    if (g_pd_n >= PROBE_DRAWS - 96 || msr_now_ns() - g_probe_pic_t0 > 100000000ull) {
+        g_probe_forced++;
+        probe_frame(-1);
+    }
+}
+// At each latch of either screen (the graphics thread), or -1 from probe_safe_point.
+static void probe_frame(int screen) {
     if (g_probe_req && !g_probe_on) {
         g_probe_req = 0;
         if (!g_probe_mem) { msr_receipt("probe: no probe buffer, not run"); return; }
         g_probe_saved_shared = g_desc_shared;
         memset(g_pref, 0, sizeof g_pref);
-        memset(g_probe_tot, 0, sizeof g_probe_tot);
-        g_probe_logged = 0;
-        g_probe_frames = 0;
-        g_probe_phase = 0;
+        memset(g_pref_last, 0, sizeof g_pref_last);
+        memset(g_psig, 0, sizeof g_psig);
+        memset(g_pt, 0, sizeof g_pt);
+        memset(&g_pplant, 0, sizeof g_pplant);
+        memset(g_unchk_by_kind, 0, sizeof g_unchk_by_kind);
+        for (u32 k = 0; k < HZ_TAB; k++) g_hz[k].probe_seen = 0;
+        g_probe_detail = 0;
+        g_probe_timelines = 0;
+        g_probe_shared_pics = 0;
+        g_probe_pic = 0;
+        g_pev_n = 0;
+        g_probe_forced = 0;
+        g_probe_mode = 0;
+        g_probe_turn_left = PROBE_TURN;
         flush(1);
         probe_begin_picture();
         g_probe_t0 = msr_now_ns();
         g_probe_on = 1;
-        msr_receipt("probe: started (about 5 s, pictures alternate Per draw and Shared)");
+        msr_receipt("probe: started (10 to 20 s; pictures in turns of %d, Per draw then Shared; the first %d Shared pictures carry planted errors)", PROBE_TURN, PROBE_PLANT_PICS);
         return;
     }
     if (!g_probe_on) return;
+    probe_event(PEV_SUBMIT, (u16)screen, 0, 0);
     flush(1);   // the picture is done on the GPU, and its writes are visible (deko3d flushes L2 at each submit)
-    probe_picture(g_probe_phase);
-    g_probe_frames++;
-    if (msr_now_ns() - g_probe_t0 >= PROBE_TIME_NS) {
+    probe_picture();
+    g_probe_pic++;
+    u64 el = msr_now_ns() - g_probe_t0;
+    if ((el >= PROBE_MIN_NS && g_probe_shared_pics >= PROBE_MIN_SHARED) || el >= PROBE_MAX_NS) {
         g_probe_on = 0;
         g_desc_shared = g_probe_saved_shared;
         g_x.valid = 0;
         g_desc_bound = 0;
-        msr_receipt("probe: done. per draw: %u pictures, %u textures checked, %u wrong. shared: %u pictures, %u textures checked, %u wrong, %u slots changed",
-                    g_probe_tot[0][0], g_probe_tot[0][1], g_probe_tot[0][2], g_probe_tot[1][0], g_probe_tot[1][1], g_probe_tot[1][2], g_probe_tot[1][3]);
+        msr_receipt("probe: done after %.1f s (%u pictures ended by the probe itself: no screen swap for 100 ms, or the draw limit near)", el / 1e9, g_probe_forced);
+        probe_report();
         return;
     }
-    g_probe_phase ^= 1;
+    if (--g_probe_turn_left <= 0) { g_probe_mode ^= 1; g_probe_turn_left = PROBE_TURN; }
     probe_begin_picture();
 }
 
@@ -1821,7 +2146,6 @@ static void lut_update(void) {
 // ---- submission ----------------------------------------------------------------------------------
 
 static unsigned g_program_uploaded = ~0u;
-static DkGpuAddr g_program_addr;
 static unsigned g_flushes;
 
 // Command memory is handed to the command buffer in 256 KB chunks around a ring. Each submitted
@@ -1894,7 +2218,10 @@ static unsigned g_ab_draws;   // draws recorded (A/B's draws a picture; dk_draw 
 // files go into this run's log folder (dkr_set_run_dir).
 #define CAP_SLOTS 6
 static char g_cap_dir[128] = "sdmc:/switch/albw-nx";
-void dkr_set_run_dir(const char* dir) { snprintf(g_cap_dir, sizeof g_cap_dir, "%s", dir); }
+void dkr_set_run_dir(const char* dir) {
+    snprintf(g_cap_dir, sizeof g_cap_dir, "%s", dir);
+    snprintf(g_probe_dir, sizeof g_probe_dir, "%s", dir);   // 0.5.1p: the draw probe's timeline file
+}
 static DkMemBlock g_cap_mem;
 static CapOp* g_cap_ops;
 static u32 g_cap_n;
@@ -2534,6 +2861,7 @@ static int tex_reads_target(const u32* r, DkImage* const* tex, Surf* cs, Surf* d
 volatile unsigned msr_draw_skip[10];
 static int dk_draw(int indexed) {
     u32* r = g_pica.reg;
+    if (g_probe_on) probe_safe_point();   // 0.5.1p
     if ((r[0x229] & 3) == 2) { msr_draw_skip[0]++; return 1; }   // geometry shader draws: not yet (none seen in this game)
     u32 n = r[0x228];
     if (!n) { msr_draw_skip[1]++; return 1; }
@@ -2881,6 +3209,7 @@ static int dk_draw(int indexed) {
     }
     DkResHandle th[4];
     for (int u = 0; u < 4; u++) th[u] = dkMakeTextureHandle(islot[u], sslot[u]);
+    if (g_probe_on && shared) probe_plant(th, tex, islot, sslot, r[0x80] & 7);   // 0.5.1p: the probe's self-test
     dkCmdBufBindTextures(g_cmd, DkStage_Fragment, 0, th, 4);
     }
     PH(4);
@@ -2996,7 +3325,9 @@ static int dk_draw(int indexed) {
         co->zf = zo - zs;
         co->state = cap_state;
     }
-    if (g_probe_on) probe_draw(tex, r[0x80] & 7, cs->addr, pica_fs_key(), shared ? islot : 0, shared ? sslot : 0, shared ? idesc : 0);   // 0.5.1p
+    int probe_skip = 0;   // 0.5.1p: the draw probe (a planted skip is part of its self-test)
+    if (g_probe_on) probe_skip = probe_draw(tex, r[0x80] & 7, cs->addr, cva, &cs->img, pica_fs_key(), n, shared ? islot : 0, shared ? sslot : 0, shared ? idesc : 0,
+                                            voff, vbytes, indexed ? ioff : 0, indexed ? n * 2 : 0);
     if (g_gpu_test != 1) {   // 0.5.1o: the hazard checker, reads first (a draw reading its own target shows as one)
         u32 dn = ++g_hz_draw_n;
         u64 fk = pica_fs_key();
@@ -3005,7 +3336,7 @@ static int dk_draw(int indexed) {
         if (r[0x113] && ((r[0x107] >> 8) & 0xF)) hz_access(&cs->img, 1, HZ_DRAW, cs->addr, dn, fk);
         if (ds) hz_access(&ds->img, 1, HZ_DRAW, cs->addr, dn, fk);
     }
-    if (g_gpu_test == 1) {}   // GPU test: everything but the draw itself
+    if (g_gpu_test == 1 || probe_skip) {}   // GPU test: everything but the draw itself
     else if (indexed) {
         dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint16, g_dyn_gpu + ioff);
         dkCmdBufDrawIndexed(g_cmd, prim, n, 1, 0, 0, 0);
@@ -3403,8 +3734,6 @@ void dkr_pace_stats(u64* total_ns, u64* max_ns) { *total_ns = g_pace_wait_ns; *m
 static void dk_latch(int screen) {
     g_gx_serial++;
     if (screen == 0) {   // test12c: which framebuffers are left and right eyes (hires_capture)
-        typedef struct { u32 left, right, stride, format; unsigned swaps; } MsrFramebuffer;   // os/hle_hid_gsp.c
-        extern MsrFramebuffer msr_fb[2];
         eye_add(g_eye_left, msr_fb[0].left);
         if (msr_fb[0].right != msr_fb[0].left) eye_add(g_eye_right, msr_fb[0].right);
     }
@@ -3429,14 +3758,15 @@ static void dk_latch(int screen) {
         wait_since_top = 0;
         cap_frame();
         ab_frame();
-        probe_frame();   // 0.5.1p
     }
+    probe_frame(screen);   // 0.5.1p: the draw probe's pictures end at either screen's latch
 }
 
 // The screens, converted on the GPU from its VRAM into out (top 400x240 then bottom 320x240, RGBA8,
 // rows bottom to top as the swapchain wants). Recorded into the caller's command buffer; returns
 // 0 for a framebuffer outside VRAM (the caller converts that one on the CPU).
 int dkr_record_screen(DkCmdBuf cmd, int screen, u32 addr, u32 stride, u32 format, DkGpuAddr out, u32 out_word) {
+    if (g_probe_on) probe_event(PEV_PRESENT, (u16)screen, 0, addr);   // 0.5.1p: the main thread's screen reads, in the probe's timeline
     u32 W = screen ? 320 : 400, bpp = (format & 7) == 0 ? 4 : (format & 7) == 1 ? 3 : 2;
     u32 bytes = W * (stride ? stride : 240 * bpp);
     if (!in_vram(addr, bytes)) return 0;
@@ -4118,9 +4448,9 @@ void dkr_init(DkDevice dev, DkQueue q, Mutex* qlock) {
     shader_load(&g_fsh, pica_fsh_dksh, pica_fsh_dksh_size, &co);
     shader_load(&g_test_vsh, selftest_vsh_dksh, selftest_vsh_dksh_size, &co);
     shader_load(&g_fsh_probe, pica_fsh_probe_dksh, pica_fsh_probe_dksh_size, &co);   // 0.5.1p
-    dkMemBlockMakerDefaults(&mm, dev, PROBE_DRAWS * 8 * 4);   // 0.5.1p: the draw probe's results
+    dkMemBlockMakerDefaults(&mm, dev, PROBE_DRAWS * PROBE_STRIDE * 4);   // 0.5.1p: the draw probe's results
     mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
-    g_probe_mem = dkMemBlockCreate(&mm);
+    g_probe_mem = dkMemBlockCreate(&mm);   // PROBE_DRAWS * PROBE_STRIDE words
     if (g_probe_mem) {
         g_probe_cpu = (u32*)dkMemBlockGetCpuAddr(g_probe_mem);
         g_probe_gpu = dkMemBlockGetGpuAddr(g_probe_mem);

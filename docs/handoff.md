@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-17 (0.5.1p).
+on 2026-12-17 (0.5.1q).
 
 ## What this is
 
@@ -185,14 +185,34 @@ sampled. Pictures alternate Per draw and Shared; Shared draws are checked agains
 each image, and their slots are read back after the GPU is idle. Receipt lines start "probe:".
 Caveat: probe pictures use the general shader, which changes GPU timing.
 
+0.5.1p run020: the flicker kept going during the probe (capture), and the probe logged 0 wrong. Its
+pictures ended only at top-screen latches, which at a pause screen come 0 to 1.4 a second, so the
+bottom-screen frames where the flicker was went unchecked. The capture's flicker frames show UI
+pieces drawn with the top screen's gameplay picture (map area, right panel), and text cut off.
+
+0.5.1q (to be uploaded): the probe rebuilt (dk_pica.c, "0.5.1p: the draw probe"; pica_fsh.glsl PROBE):
+pictures end at either screen's latch, or by the probe itself at a draw's start after 100 ms with no
+swap or near the draw limit; turns of 3 pictures, Per draw then Shared; at least 10 s and 30 Shared
+pictures, at most 20 s. Per draw: size, middle texel and a 4-texel hash per unit, the draw's
+fragment count. Checks: wrong image (size), wrong pixels at the same content version (HzImg.cgen,
+moved by every write hz_access sees) or against a static texture's last Per draw content, missing or
+cut draws (fragments against Per draw for the same draw signature), and after the GPU is idle the
+slots, vertex bytes, index bytes and vertex program copy against what was written. Self-test:
+planted wrong textures (unit 0 pointed at the draw before's slot) and planted skipped draws in the
+first 6 Shared pictures, with caught counts. Also: last writer and picture of each flagged texture,
+redirected targets (eye reuse), an address map with overlaps (screen buffers, targets, sampled
+textures), a timeline of every GPU step (and the main thread's screen reads) of up to 3 pictures with
+findings, in probe_timeline.txt in the run folder. Report lines start "probe:".
+
 ## Next step
 
-Alec's 0.5.1p session with Texture bindings Shared: title screen, pause menu (run the Draw probe
-there and note whether the screen flickered during it), one NPC text box. If clean, make Shared the
-default and strip the testing code (startup self-tests, hitch lines, layout dumps, the GPU test
-row's Shared tests, the checker, the probe) but keep Draw state Check and the waits from 0.5.1l and
-0.5.1n. If it flickers, the probe's wrong-texture lines (which draw, what it got, from which draw,
-slots changed or not) give the cause.
+Alec's 0.5.1q session, Texture bindings Shared: the Draw probe at the pause screen (stay 20 s), then
+again with an NPC text box open (20 s). Read the probe report: findings name the draw, what it got,
+from where, and the timeline shows the order of GPU steps that produced it. Fix from that. Then make
+Shared the default and strip the testing code (startup self-tests, hitch lines, layout dumps, the GPU
+test row's Shared tests, the checker, the probe) but keep Draw state Check and the waits from 0.5.1l
+and 0.5.1n. Never make Shared the default without the title screen, pause screen and text boxes
+checked.
 
 ## Touch menus: what other ports do (researched Dec 2026)
 
