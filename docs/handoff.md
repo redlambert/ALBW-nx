@@ -178,14 +178,21 @@ overlay and the Quit frame missing), not torn or half-drawn pictures.
 0.5.1p (to be uploaded): Shared made to work as MSR-nx's (which does not flicker): no kept values
 under Shared (every draw writes fresh slots; MSR-nx has no vals_same), and VRAM jobs put their
 descriptors in the shared set instead of binding a set of their own (kernel_ex). Per draw is still
-the default. The 5 s hazard line now also counts accesses checked and kernels on the shared set.
+the default. Plus the draw probe: GPU test "Draw probe" (starts as the menu closes, about 5 s).
+Every draw uses pica_fsh_probe (pica_fsh.glsl with PROBE, built by mkshaders.py; the normal
+shaders compile byte-identical), which writes per draw the size and middle texel of each texture it
+sampled. Pictures alternate Per draw and Shared; Shared draws are checked against Per draw's view of
+each image, and their slots are read back after the GPU is idle. Receipt lines start "probe:".
+Caveat: probe pictures use the general shader, which changes GPU timing.
 
 ## Next step
 
-Alec's 0.5.1p session with Texture bindings Shared: title screen, pause menu, one NPC text box. If
-clean, make Shared the default, then strip the testing code (startup self-tests, hitch lines,
-layout dumps, the GPU test row's Shared tests, the checker) but keep Draw state Check and the waits
-from 0.5.1l and 0.5.1n. If it still flickers, try each half alone to see which mattered.
+Alec's 0.5.1p session with Texture bindings Shared: title screen, pause menu (run the Draw probe
+there and note whether the screen flickered during it), one NPC text box. If clean, make Shared the
+default and strip the testing code (startup self-tests, hitch lines, layout dumps, the GPU test
+row's Shared tests, the checker, the probe) but keep Draw state Check and the waits from 0.5.1l and
+0.5.1n. If it flickers, the probe's wrong-texture lines (which draw, what it got, from which draw,
+slots changed or not) give the cause.
 
 ## Touch menus: what other ports do (researched Dec 2026)
 

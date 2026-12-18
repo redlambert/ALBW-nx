@@ -72,6 +72,9 @@ static int desc_smp_get(const DkSamplerDescriptor* d);
 enum { HZ_DRAW, HZ_CLEAR, HZ_COPY, HZ_JOB };
 static void hz_access(const DkImage* img, int write, int kind, u32 tgt, u32 dn, u64 key);
 static unsigned g_hz_draw_n;   // draws this frame
+// 0.5.1p: the draw probe (see probe_draw)
+static volatile int g_probe_on;
+static DkShader g_fsh_probe;
 #define dkCmdBufBarrier(c, m, i) hz_barrier((c), (m), (i))
 #define dkCmdBufBindImageDescriptorSet(c, a, n) (hz_bind_set(c), (dkCmdBufBindImageDescriptorSet)((c), (a), (n)))
 #define dkQueueWaitIdle(q) (hz_idle(), (dkQueueWaitIdle)(q))
@@ -1355,6 +1358,7 @@ typedef struct {
     u32 rd_n, wr_n;          // the draw's number in its frame
     u64 rd_key, wr_key;      // for draws: the pixel shader key
     unsigned touch_e;        // in the touched list for this stretch
+    unsigned gen;            // 0.5.1p: moves whenever the image is set up again (the probe's reference)
 } HzImg;
 #define HZ_TAB 4096
 static HzImg g_hz[HZ_TAB];
@@ -1384,6 +1388,7 @@ static void hz_init(const DkImage* img, DkMemBlock mem, u32 off, u32 size) {
     if (!e) return;
     e->mem = mem; e->off = off; e->size = size;
     e->rd_e = e->wr_e = 0;   // a new image: what was there before is the old image's
+    e->gen++;
 }
 static void hz_new_stretch(void) {
     g_hz_e++;
@@ -1495,6 +1500,198 @@ void dkr_hz_report(void) {
             if (g_hz_sig_count[s]) { p += snprintf(line + p, sizeof line - p, " %u: %u", s + 1, g_hz_sig_count[s]); g_hz_sig_count[s] = 0; any = 1; }
         if (any) msr_receipt("%s", line);
     }
+}
+
+// ---- 0.5.1p: the draw probe --------------------------------------------------------------------
+// GPU test "Draw probe" (starts as the port menu closes, runs about 5 s). Every draw uses
+// pica_fsh_probe: the general fragment shader plus a few lines that write, for the draw, the size
+// and middle texel of each texture the GPU actually sampled and a mark that it colored pixels
+// (pica_fsh.glsl, PROBE). The normal shaders are untouched. Pictures alternate Per draw and Shared,
+// starting with Per draw. Per draw never flickers, so its pictures say what each texture looks like
+// (by image and its setup count, HzImg.gen). Each Shared draw's sampled textures are checked against
+// that; a wrong one is logged with the draw, its slots, what it got instead and which draw of the
+// picture meant that texture. After each picture the GPU goes idle and every Shared draw's slots
+// are read back and compared with what was written for it. Per draw pictures are checked the same
+// way against the earlier ones, so the method's own error rate is in the log too.
+#define PROBE_DRAWS 4096
+#define PROBE_TIME_NS 5000000000ull
+#define PROBE_REF_N 4096
+typedef struct {
+    u32 tgt, tc;
+    u64 fk;
+    const DkImage* tex[4];
+    unsigned gen[4];
+    u32 islot[4], sslot[4];
+    u64 dh[4];   // Shared: a hash of the image descriptor written in each slot
+} ProbeDraw;
+typedef struct { const DkImage* img; unsigned gen; u32 size, texel, seen; u8 texel_varies, used; } ProbeRef;
+static DkMemBlock g_probe_mem;
+static u32* g_probe_cpu;
+static DkGpuAddr g_probe_gpu;
+static volatile int g_probe_req;
+static int g_probe_phase, g_probe_saved_shared, g_probe_frames;   // phase 0: a Per draw picture, 1: Shared
+static u64 g_probe_t0;
+static ProbeDraw g_pd[PROBE_DRAWS];
+static u32 g_pd_n, g_pd_over;
+static ProbeRef g_pref[PROBE_REF_N];
+static unsigned g_probe_logged, g_probe_tot[2][4];   // [per draw, shared][pictures, draws checked, wrong, slots changed]
+static ProbeRef* probe_ref(const DkImage* img, unsigned gen, int add) {
+    u32 h = (u32)((((uintptr_t)img >> 4) ^ gen * 0x9E3779B9u) * 2654435761u) % PROBE_REF_N;
+    for (u32 k = 0; k < PROBE_REF_N; k++, h = (h + 1) % PROBE_REF_N) {
+        ProbeRef* e = &g_pref[h];
+        if (e->used && e->img == img && e->gen == gen) return e;
+        if (!e->used) {
+            if (!add) return 0;
+            memset(e, 0, sizeof *e);
+            e->used = 1;
+            e->img = img;
+            e->gen = gen;
+            return e;
+        }
+    }
+    return 0;
+}
+static unsigned hz_gen(const DkImage* img) {
+    HzImg* e = img ? hz_find(img, 0) : 0;
+    return e ? e->gen : 0;
+}
+// Called by every draw while the probe runs, just before the draw command: the draw's number for
+// the shader, the probe buffer, and what the draw means to sample.
+static void probe_draw(DkImage* const tex[3], u32 tc, u32 tgt, u64 fk, const u32* islot, const u32* sslot, const DkImageDescriptor* idesc) {
+    u32 id[4] = {g_pd_n < PROBE_DRAWS ? g_pd_n : 0xFFFFFFFFu, 0, 0, 0};
+    DkGpuAddr pu = dkMemBlockGetGpuAddr(g_ubo) + 0x1200;   // after the kernels' and the main thread's
+    dkCmdBufPushConstants(g_cmd, pu, 256, 0, 16, id);
+    DkBufExtents pb = {pu, 256};
+    dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 3, &pb, 1);
+    DkBufExtents ps = {g_probe_gpu, PROBE_DRAWS * 8 * 4};
+    dkCmdBufBindStorageBuffers(g_cmd, DkStage_Fragment, 0, &ps, 1);
+    if (g_pd_n >= PROBE_DRAWS) { g_pd_over++; return; }
+    ProbeDraw* d = &g_pd[g_pd_n++];
+    memset(d, 0, sizeof *d);
+    d->tgt = tgt;
+    d->tc = tc;
+    d->fk = fk;
+    for (int u = 0; u < 4; u++) {
+        d->tex[u] = u < 3 ? tex[u] : &g_lut_img;
+        if (!d->tex[u] && u < 3) d->tex[u] = &g_lut_img;   // the draw binds the light tables for a disabled unit
+        d->gen[u] = hz_gen(d->tex[u]);
+        if (islot) {
+            d->islot[u] = islot[u];
+            d->sslot[u] = sslot[u];
+            d->dh[u] = hash_bytes(&idesc[u], sizeof idesc[u]);
+        }
+    }
+}
+static int probe_unit_on(const ProbeDraw* d, int u) { return u == 3 || ((d->tc >> u) & 1); }
+// The picture just recorded is done on the GPU (flush(1) before this): check it, learn from it.
+static void probe_picture(int shared) {
+    unsigned checked = 0, wrong = 0, changed = 0, pixels = 0;
+    for (u32 i = 0; i < g_pd_n; i++) {
+        ProbeDraw* d = &g_pd[i];
+        const u32* g = g_probe_cpu + i * 8;
+        if (g[7] != i + 1) continue;   // colored no pixel: the shader never ran
+        pixels++;
+        if (shared) {
+            for (int u = 0; u < 4; u++) {
+                u64 now = hash_bytes(g_desc_cpu + (size_t)d->islot[u] * sizeof(DkImageDescriptor), sizeof(DkImageDescriptor));
+                if (now != d->dh[u]) {
+                    changed++;
+                    if (g_probe_logged < 60) {
+                        g_probe_logged++;
+                        char a[96];
+                        hz_name(d->tex[u], a, sizeof a);
+                        msr_receipt("probe: shared picture %u draw %u unit %d: slot %u was changed after it was written for %s",
+                                    g_probe_frames, i, u, d->islot[u], a);
+                    }
+                }
+            }
+        }
+        for (int u = 0; u < 4; u++) {
+            if (!probe_unit_on(d, u)) continue;
+            u32 size = g[u * 2], texel = u < 3 ? g[u * 2 + 1] : 0;
+            ProbeRef* ref = probe_ref(d->tex[u], d->gen[u], !shared);
+            if (!ref) continue;
+            if (!ref->size && !shared) { ref->size = size; ref->texel = texel; ref->seen = 1; continue; }   // first sight (Per draw)
+            if (!ref->size) continue;   // Shared: nothing to compare with yet
+            checked++;
+            // the texel counts once two Per draw sightings agreed and none differed (a render target's
+            // or an animated texture's content moves: then the size only)
+            int texel_ok = !ref->texel_varies && ref->seen >= 2 && u < 3;
+            int bad = size != ref->size || (texel_ok && texel != ref->texel);
+            if (!shared) {
+                if (size == ref->size && texel != ref->texel) ref->texel_varies = 1;
+                if (size == ref->size) { ref->seen++; bad = 0; }
+            }
+            if (!bad) continue;
+            wrong++;
+            if (g_probe_logged >= 60) continue;
+            g_probe_logged++;
+            char a[96], b[96] = "no texture seen in a Per draw picture";
+            hz_name(d->tex[u], a, sizeof a);
+            const DkImage* got = 0;
+            for (u32 k = 0; k < PROBE_REF_N; k++) {
+                ProbeRef* e = &g_pref[k];
+                if (e->used && e->size == size && (e->texel_varies || u == 3 || e->texel == texel) && e->img != d->tex[u]) { got = e->img; break; }
+            }
+            int from = -1;
+            if (got) {
+                hz_name(got, b, sizeof b);
+                for (int j = (int)i - 1; j >= 0 && from < 0; j--)
+                    for (int v = 0; v < 4; v++) if (g_pd[j].tex[v] == got) { from = j; break; }
+            }
+            msr_receipt("probe: %s picture %u draw %u into %08X (pixel shader %016llX) unit %d meant %s (%ux%u, texel %08X) but sampled %ux%u texel %08X: looks like %s",
+                        shared ? "shared" : "per draw", g_probe_frames, i, d->tgt, (unsigned long long)d->fk, u, a,
+                        ref->size >> 16, ref->size & 0xFFFF, ref->texel, size >> 16, size & 0xFFFF, texel, b);
+            if (from >= 0) msr_receipt("probe:   that texture was meant by draw %d of this picture (%u draws before); slots of this draw %u %u %u %u, samplers %u %u %u %u",
+                                       from, i - (u32)from, d->islot[0], d->islot[1], d->islot[2], d->islot[3], d->sslot[0], d->sslot[1], d->sslot[2], d->sslot[3]);
+        }
+    }
+    unsigned* t = g_probe_tot[shared];
+    t[0]++; t[1] += checked; t[2] += wrong; t[3] += changed;
+    msr_receipt("probe: %s picture %u: %u draws (%u past the limit), %u colored pixels, %u textures checked, %u wrong, %u slots changed",
+                shared ? "shared  " : "per draw", g_probe_frames, g_pd_n, g_pd_over, pixels, checked, wrong, changed);
+}
+static void probe_begin_picture(void) {
+    memset(g_probe_cpu, 0, PROBE_DRAWS * 8 * 4);   // the GPU is idle (flush(1) before)
+    g_pd_n = 0;
+    g_pd_over = 0;
+    g_desc_shared = g_probe_phase;
+    g_x.valid = 0;
+    g_desc_bound = 0;
+}
+// At each top-screen picture (dkr_latch, the graphics thread).
+static void probe_frame(void) {
+    if (g_probe_req && !g_probe_on) {
+        g_probe_req = 0;
+        if (!g_probe_mem) { msr_receipt("probe: no probe buffer, not run"); return; }
+        g_probe_saved_shared = g_desc_shared;
+        memset(g_pref, 0, sizeof g_pref);
+        memset(g_probe_tot, 0, sizeof g_probe_tot);
+        g_probe_logged = 0;
+        g_probe_frames = 0;
+        g_probe_phase = 0;
+        flush(1);
+        probe_begin_picture();
+        g_probe_t0 = msr_now_ns();
+        g_probe_on = 1;
+        msr_receipt("probe: started (about 5 s, pictures alternate Per draw and Shared)");
+        return;
+    }
+    if (!g_probe_on) return;
+    flush(1);   // the picture is done on the GPU, and its writes are visible (deko3d flushes L2 at each submit)
+    probe_picture(g_probe_phase);
+    g_probe_frames++;
+    if (msr_now_ns() - g_probe_t0 >= PROBE_TIME_NS) {
+        g_probe_on = 0;
+        g_desc_shared = g_probe_saved_shared;
+        g_x.valid = 0;
+        g_desc_bound = 0;
+        msr_receipt("probe: done. per draw: %u pictures, %u textures checked, %u wrong. shared: %u pictures, %u textures checked, %u wrong, %u slots changed",
+                    g_probe_tot[0][0], g_probe_tot[0][1], g_probe_tot[0][2], g_probe_tot[1][0], g_probe_tot[1][1], g_probe_tot[1][2], g_probe_tot[1][3]);
+        return;
+    }
+    g_probe_phase ^= 1;
+    probe_begin_picture();
 }
 
 static void tex_create(Tex* t, u32 w, u32 h) {
@@ -2068,6 +2265,7 @@ static void ab_frame(void) {
 void dkr_gpu_test_menu(int open) {
     g_ab_hold = open;
     if (open) return;
+    if (g_gpu_test_pending == 11) { g_probe_req = 1; g_gpu_test_pending = 0; }   // 0.5.1p: the draw probe
     int m = g_gpu_test_pending;
     g_ab_req = m == 5 ? 1 : 2;
     if ((m == 3 || m == 4) && !g_cap_req && g_cap_left <= 0 && !g_cap_pass) {
@@ -2722,6 +2920,7 @@ static int dk_draw(int indexed) {
         }
     }
     sh[0] = e->sh[0]; sh[1] = e->sh[1]; ez = e->ez;
+    if (g_probe_on) { sh[1] = &g_fsh_probe; ez = 0; }   // 0.5.1p: the draw probe's shader (see probe_draw)
     cap_state = (u8)((e->dss.depthTestEnable ? 1 : 0) | (e->dss.depthWriteEnable ? 2 : 0) | (e->cst.blendEnableMask ? 4 : 0) |
                      (r[0x104] & 1 ? 8 : 0) | (e->dss.stencilTestEnable ? 16 : 0));
     cap_area = e->sc.width * e->sc.height;
@@ -2797,6 +2996,7 @@ static int dk_draw(int indexed) {
         co->zf = zo - zs;
         co->state = cap_state;
     }
+    if (g_probe_on) probe_draw(tex, r[0x80] & 7, cs->addr, pica_fs_key(), shared ? islot : 0, shared ? sslot : 0, shared ? idesc : 0);   // 0.5.1p
     if (g_gpu_test != 1) {   // 0.5.1o: the hazard checker, reads first (a draw reading its own target shows as one)
         u32 dn = ++g_hz_draw_n;
         u64 fk = pica_fs_key();
@@ -3229,6 +3429,7 @@ static void dk_latch(int screen) {
         wait_since_top = 0;
         cap_frame();
         ab_frame();
+        probe_frame();   // 0.5.1p
     }
 }
 
@@ -3906,9 +4107,9 @@ void dkr_init(DkDevice dev, DkQueue q, Mutex* qlock) {
                                        vram_load_dksh_size, vram_texdecode_dksh_size, vram_screen_dksh_size, vram_transfer_img_dksh_size,
                                        vram_copy_img_dksh_size, vram_hires_dksh_size, vram_texup_dksh_size, vram_imgcopy_dksh_size, vram_dump_dksh_size,
                                        vram_fbpic_dksh_size, vram_picstore_dksh_size, vram_picscreen_dksh_size};
-    u32 all = pica_vsh_dksh_size + pica_fsh_dksh_size + selftest_vsh_dksh_size;
+    u32 all = pica_vsh_dksh_size + pica_fsh_dksh_size + selftest_vsh_dksh_size + pica_fsh_probe_dksh_size;
     for (int k = 0; k < K_COUNT; k++) all += ksize[k];
-    u32 code_size = ((all + (3 + K_COUNT) * DK_SHADER_CODE_ALIGNMENT + DK_SHADER_CODE_UNUSABLE_SIZE) + DK_MEMBLOCK_ALIGNMENT - 1) & ~(DK_MEMBLOCK_ALIGNMENT - 1);
+    u32 code_size = ((all + (4 + K_COUNT) * DK_SHADER_CODE_ALIGNMENT + DK_SHADER_CODE_UNUSABLE_SIZE) + DK_MEMBLOCK_ALIGNMENT - 1) & ~(DK_MEMBLOCK_ALIGNMENT - 1);
     dkMemBlockMakerDefaults(&mm, dev, code_size);
     mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code;
     g_code = dkMemBlockCreate(&mm);
@@ -3916,6 +4117,14 @@ void dkr_init(DkDevice dev, DkQueue q, Mutex* qlock) {
     shader_load(&g_vsh, pica_vsh_dksh, pica_vsh_dksh_size, &co);
     shader_load(&g_fsh, pica_fsh_dksh, pica_fsh_dksh_size, &co);
     shader_load(&g_test_vsh, selftest_vsh_dksh, selftest_vsh_dksh_size, &co);
+    shader_load(&g_fsh_probe, pica_fsh_probe_dksh, pica_fsh_probe_dksh_size, &co);   // 0.5.1p
+    dkMemBlockMakerDefaults(&mm, dev, PROBE_DRAWS * 8 * 4);   // 0.5.1p: the draw probe's results
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    g_probe_mem = dkMemBlockCreate(&mm);
+    if (g_probe_mem) {
+        g_probe_cpu = (u32*)dkMemBlockGetCpuAddr(g_probe_mem);
+        g_probe_gpu = dkMemBlockGetGpuAddr(g_probe_mem);
+    }
     for (int k = 0; k < K_COUNT; k++) shader_load(&g_k[k], kcode[k], ksize[k], &co);
 
     // the GPU's copy of VRAM, empty like the guest's at boot. (dkr_init runs before the guest

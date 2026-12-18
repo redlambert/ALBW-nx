@@ -13,6 +13,12 @@ Newest first.
   kernels bound a set of their own, so the shared set was bound again after each one. 0.5.1p does as
   MSR-nx: vals_same is never set under Shared, and kernel_ex puts its two descriptors in the shared
   set (room made before its first barrier, since making room may submit the list)
+- deko3d's source: every queue flush invalidates the descriptor caches and L2 (postSubmitFlush), so
+  stale cached slots are ruled out; binding a set only points the 3D and compute engines at it,
+  with no wait; a Full barrier stops the command processor prefetching until all earlier work is done
+- The draw probe (GPU test "Draw probe"): ground truth from the GPU of which texture each draw
+  sampled, Shared against Per draw, with the slots of any wrong one. Built with a native uam in
+  the sandbox: pica_fsh.dksh comes out byte-identical to the one before; pica_fsh_probe compiles
 
 ## 2026-12-16: 0.5.1o, a hazard checker for the Shared flicker (run016, run017)
 

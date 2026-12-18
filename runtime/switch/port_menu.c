@@ -20,8 +20,9 @@ int g_gpu_test_mode;   // switch-test10: 0 off, 1 skip draws, 2 flat pixels (thi
                        // state and deko3d stopped the game (2359-0001); the trace and A/B ran fine
 // 0.5.1l: 6 "No upload waits" (dk_pica.c wait_before_overwrite off, to see the flicker it stops)
 // 0.5.1m: 7 to 10 the Shared tests (dk_pica.c g_shared_test)
-#define GPU_TEST_N 10
-static const int k_gpu_test_modes[GPU_TEST_N] = {0, 1, 2, 4, 5, 6, 7, 8, 9, 10};   // the row's choices, as dkr_set_gpu_test numbers them
+// 0.5.1p: 11 "Draw probe" (dk_pica.c probe_frame), started when the menu closes, runs once
+#define GPU_TEST_N 11
+static const int k_gpu_test_modes[GPU_TEST_N] = {0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11};   // the row's choices, as dkr_set_gpu_test numbers them
 static const char* gpu_test_name(int m) {
     switch (m) {
     case 1: return "Skip draws";
@@ -33,6 +34,7 @@ static const char* gpu_test_name(int m) {
     case 8: return "Shared: new cache";
     case 9: return "Shared: both";
     case 10: return "Shared: rebind";
+    case 11: return "Draw probe";
     }
     return "Off";
 }
@@ -328,7 +330,7 @@ static void open_menu(int open) {
     msr_receipt("menu: %s", open ? "opened (game paused)" : "closed");
     if (!open) save();
     dkr_gpu_test_menu(open);   // 0.5.1j: a capture, trace or A/B starts as the menu closes
-    if (!open && g_gpu_test_mode == 4) {   // the trace runs once: the row goes back to Off
+    if (!open && (g_gpu_test_mode == 4 || g_gpu_test_mode == 11)) {   // the trace and the probe run once: the row goes back to Off
         g_gpu_test_mode = 0;
         dkr_set_gpu_test(0);
     }

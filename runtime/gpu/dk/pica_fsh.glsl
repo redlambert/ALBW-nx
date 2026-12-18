@@ -21,6 +21,15 @@ layout (std140, binding = 1) uniform FragmentState {
     vec4 depth;       // x scale, y offset, z 1 for a w-buffer
 };
 
+#ifdef PROBE
+// 0.5.1p: the draw probe (dk_pica.c, probe_*). Built only into pica_fsh_probe (mkshaders.py); the
+// pack and the shaders compiled on the Switch never define PROBE. Each draw writes the size and
+// the middle texel of the textures it actually sampled, and a mark that it colored pixels, so the
+// CPU can check them against the textures it meant.
+layout (std430, binding = 0) buffer Probe { uint probe[]; };
+layout (std140, binding = 3) uniform ProbeId { uvec4 pid; };
+#endif
+
 // The register's word: the uvec4 by index, then the component by plain choices. No array in this
 // shader is indexed by a run-time value: the compiler puts such arrays in local memory, and the
 // general shader (the only one that had local memory, 2048 bytes per warp) is where the screen
@@ -231,6 +240,23 @@ bool alpha_ok(uint f, float a, float ref) {
 }
 
 void main() {
+#ifdef PROBE
+    if (pid.x < 4096u) {
+        uint b = pid.x * 8u;
+        ivec2 s0 = textureSize(tex0, 0);
+        ivec2 s1 = textureSize(tex1, 0);
+        ivec2 s2 = textureSize(tex2, 0);
+        ivec2 s3 = textureSize(luts, 0);
+        probe[b + 0u] = (uint(s0.x) << 16) | uint(s0.y);
+        probe[b + 1u] = packUnorm4x8(texelFetch(tex0, s0 / 2, 0));
+        probe[b + 2u] = (uint(s1.x) << 16) | uint(s1.y);
+        probe[b + 3u] = packUnorm4x8(texelFetch(tex1, s1 / 2, 0));
+        probe[b + 4u] = (uint(s2.x) << 16) | uint(s2.y);
+        probe[b + 5u] = packUnorm4x8(texelFetch(tex2, s2 / 2, 0));
+        probe[b + 6u] = (uint(s3.x) << 16) | uint(s3.y);
+        probe[b + 7u] = pid.x + 1u;
+    }
+#endif
     prim = clamp(v_color, 0.0, 1.0);
     texc0 = texc1 = texc2 = texc3 = vec4(0.0, 0.0, 0.0, 1.0);
     uint tc = reg(0x80u);
