@@ -106,6 +106,74 @@ static volatile unsigned g_jobs_live;
 // the GPU has finished with it (normally long ago). Test 6b crashed when nothing ever freed memory.
 static u32 g_dyn_seg;
 static void dyn_next_segment(void);
+// ---- 0.5.1q: the overwrite guard ------------------------------------------------------------------
+// run021: the flicker never happened while the draw probe ran (it makes the CPU wait for the GPU at
+// every picture) and came back the moment it stopped. So: does the CPU write, for a new picture,
+// memory that an earlier picture still being drawn on the GPU reads? Every CPU write into GPU memory
+// goes through the dynamic ring (dyn_alloc: vertex and index bytes, the vertex program copy, upload
+// staging, light tables, Per draw descriptors) or the shared descriptor slots (desc_img_put). Each
+// picture (screen latch to screen latch) keeps the span of ring and slot positions it wrote, counted
+// on without wrapping, and its fence. A new write that lands on the ring or slot addresses of a
+// picture whose fence has not passed is logged with what was written (size, alignment, the caller's
+// address for the .elf) and which picture still needed it. Always on; costs a compare per write.
+#define GUARD_PICS 128   // spans in flight (a span is the work of one submit)
+typedef struct { u64 d0, d1, s0, s1; DkFence fence; int live; unsigned no, pic; } GuardPic;
+static GuardPic g_gp[GUARD_PICS];
+static unsigned g_gp_no;                 // the picture being recorded
+static u64 g_dyn_cycle, g_desc_cycle;    // ring wraps so far
+static u64 g_gp_d0, g_gp_s0;             // where the picture being recorded started
+static unsigned g_guard_hits[2], g_guard_logged, g_guard_pics_checked, g_guard_dropped, g_guard_latches;
+static u64 g_gp_s1_now(void);   // the slot position counted without wrapping (after the slot code)
+static int guard_pending(GuardPic* g) {
+    if (!g->live) return 0;
+    if (dkFenceWait(&g->fence, 0) == DkResult_Success) { g->live = 0; return 0; }
+    return 1;
+}
+// A write of [w0, w1) in ring positions counted without wrapping; ring bytes or slots in size. Spans
+// end at each submit (flush), not at each picture: what a span wrote is read only by that submit's
+// work (the kept vertex program copy can be read later, which can only hide a hit, not invent one).
+static void guard_write(int which, u64 w0, u64 w1, u64 ring, u32 size, u32 align, void* caller) {
+    if (w1 <= ring) return;
+    u64 o0 = w0 >= ring ? w0 - ring : 0, o1 = w1 - ring;   // the positions this write lands on, one ring back
+    for (int k = 0; k < GUARD_PICS; k++) {
+        GuardPic* g = &g_gp[k];
+        if (!g->live) continue;
+        u64 a = which ? g->s0 : g->d0, b = which ? g->s1 : g->d1;
+        if (a >= o1 || o0 >= b) continue;
+        if (!guard_pending(g)) continue;
+        g_guard_hits[which]++;
+        if (g_guard_logged < 40) {
+            g_guard_logged++;
+            msr_receipt("guard: OVERWRITE: %s write of %u bytes (alignment %u, from %p) in submit %u (picture %u) lands on %s of submit %u (picture %u), which the GPU has not finished",
+                        which ? "descriptor slot" : "dynamic ring", size, align, caller, g_gp_no, g_guard_latches, which ? "a slot" : "ring bytes", g->no, g->pic);
+        }
+    }
+    {   // the picture being recorded wrapping onto its own start
+        u64 a = which ? g_gp_s0 : g_gp_d0;
+        if (o1 > a && g_guard_logged < 40) {
+            g_guard_hits[which]++;
+            g_guard_logged++;
+            msr_receipt("guard: OVERWRITE: submit %u is larger than the %s and wrapped onto its own start", g_gp_no, which ? "descriptor slots" : "dynamic ring");
+        }
+    }
+}
+// At each submit, after its fence is signalled: the span just submitted is in flight with that fence.
+static void guard_picture_end(const DkFence* last) {
+    GuardPic* g = &g_gp[g_gp_no % GUARD_PICS];
+    if (g->live && guard_pending(g)) g_guard_dropped++;   // still in flight 128 submits later: no longer tracked
+    g->d0 = g_gp_d0;
+    g->d1 = g_dyn_cycle * DYN_SIZE + g_dyn_pos;
+    g->s0 = g_gp_s0;
+    g->s1 = g_gp_s1_now();
+    g->fence = *last;
+    g->live = 1;
+    g->no = g_gp_no;
+    g->pic = g_guard_latches;
+    g_gp_no++;
+    g_guard_pics_checked++;
+    g_gp_d0 = g->d1;
+    g_gp_s0 = g->s1;
+}
 static u32 dyn_alloc(u32 size, u32 align) {
     u32 p = (g_dyn_pos + align - 1) & ~(align - 1);
     if (p + size > (g_dyn_seg + 1) * DYN_SEG) {
@@ -113,6 +181,7 @@ static u32 dyn_alloc(u32 size, u32 align) {
         p = (g_dyn_pos + align - 1) & ~(align - 1);
     }
     g_dyn_pos = p + size;
+    guard_write(0, g_dyn_cycle * DYN_SIZE + p, g_dyn_cycle * DYN_SIZE + p + size, DYN_SIZE, size, align, __builtin_return_address(0));   // 0.5.1q
     return p;
 }
 // Room for need bytes in the current segment (a draw keeps all its data together).
@@ -331,7 +400,8 @@ static u8 g_cap_pre;
 void dkr_set_gpu_test(int m) {
     g_gpu_test = m == 1 || m == 2 ? m : 0;
     g_upload_wait = m != 6;   // 0.5.1l: "No upload waits"
-    g_shared_test = m >= 7 && m <= 10 ? m : 0;   // 0.5.1m
+    g_shared_test = (m >= 7 && m <= 10) || m == 12 || m == 13 ? m : 0;   // 0.5.1m; 0.5.1q 12 and 13
+    g_x.valid = 0;   // 0.5.1q: a kept translation holds the shader the last choice used
     g_gpu_test_pending = m;
     g_x.valid = 0;
 }
@@ -1502,6 +1572,9 @@ void dkr_hz_report(void) {
     g_hz_full = 0;
     g_hz_accesses = 0;
     g_kshared_runs = 0;
+    msr_receipt("  guard (0.5.1q): %u submits checked, overwrites of memory unfinished GPU work needed: %u in the dynamic ring, %u in the descriptor slots; %u spans dropped untracked",
+                g_guard_pics_checked, g_guard_hits[0], g_guard_hits[1], g_guard_dropped);
+    g_guard_pics_checked = g_guard_hits[0] = g_guard_hits[1] = g_guard_dropped = 0;
     memset(g_hz_cnt, 0, sizeof g_hz_cnt);
     if (g_hz_sig_n) {
         char line[512];
@@ -2180,6 +2253,7 @@ static void flush_body(int wait) {
     dkQueueSubmitCommands(g_q, dkCmdBufFinishList(g_cmd));
     pic_publish();   // under the queue lock: the main thread's present goes after this submit
     dkQueueSignalFence(g_q, &g_last_fence, false);
+    guard_picture_end(&g_last_fence);   // 0.5.1q: the overwrite guard (see guard_write)
     dkQueueFlush(g_q);
     if (wait) { MSR_PERF_BEGIN(PERF_GPU_WAIT); u64 w0 = armGetSystemTick(); dkQueueWaitIdle(g_q); MSR_PERF_END(PERF_GPU_WAIT); led_add(LED_POOL_WAIT_NS, armTicksToNs(armGetSystemTick() - w0)); }
     mutexUnlock(g_qlock);
@@ -2205,6 +2279,7 @@ static void dyn_next_segment(void) {
     g_seg_fence[g_dyn_seg] = g_last_fence;
     g_seg_pending[g_dyn_seg] = 1;
     g_dyn_seg = (g_dyn_seg + 1) % DYN_SEGS;
+    if (!g_dyn_seg) g_dyn_cycle++;   // 0.5.1q: the guard's count of ring wraps
     if (g_seg_pending[g_dyn_seg]) { dkFenceWait(&g_seg_fence[g_dyn_seg], -1); g_seg_pending[g_dyn_seg] = 0; }
     g_dyn_pos = g_dyn_seg * DYN_SEG;
     g_program_uploaded = ~0u;   // the program copy lived in the segment left behind
@@ -2621,6 +2696,7 @@ static void desc_reserve(u32 n) {
     g_desc_seg_fence[g_desc_seg] = g_last_fence;
     g_desc_seg_pending[g_desc_seg] = 1;
     g_desc_seg = (g_desc_seg + 1) % DESC_SEGS;
+    if (!g_desc_seg) g_desc_cycle++;   // 0.5.1q: the guard's count of slot wraps
     if (g_desc_seg_pending[g_desc_seg]) {
         u64 t0 = armGetSystemTick();
         dkFenceWait(&g_desc_seg_fence[g_desc_seg], -1);
@@ -2633,7 +2709,9 @@ static void desc_reserve(u32 n) {
     g_desc_wraps++;
     g_desc_inval = 1;   // slots used before: no line of them kept in the descriptor cache
 }
+static u64 g_gp_s1_now(void) { return g_desc_cycle * DESC_IMG_N + g_desc_img_pos; }
 static u32 desc_img_put(const DkImageDescriptor* d) {
+    guard_write(1, g_gp_s1_now(), g_gp_s1_now() + 1, DESC_IMG_N, sizeof *d, 1, __builtin_return_address(0));   // 0.5.1q
     memcpy(g_desc_cpu + g_desc_img_pos * sizeof(DkImageDescriptor), d, sizeof *d);
     return g_desc_img_pos++;
 }
@@ -3250,6 +3328,7 @@ static int dk_draw(int indexed) {
     }
     sh[0] = e->sh[0]; sh[1] = e->sh[1]; ez = e->ez;
     if (g_probe_on) { sh[1] = &g_fsh_probe; ez = 0; }   // 0.5.1p: the draw probe's shader (see probe_draw)
+    else if (g_shared_test == 13 && g_desc_shared) { sh[1] = &g_fsh; ez = 0; }   // 0.5.1q GPU test "Shared: general shader"
     cap_state = (u8)((e->dss.depthTestEnable ? 1 : 0) | (e->dss.depthWriteEnable ? 2 : 0) | (e->cst.blendEnableMask ? 4 : 0) |
                      (r[0x104] & 1 ? 8 : 0) | (e->dss.stencilTestEnable ? 16 : 0));
     cap_area = e->sc.width * e->sc.height;
@@ -3738,6 +3817,8 @@ static void dk_latch(int screen) {
         if (msr_fb[0].right != msr_fb[0].left) eye_add(g_eye_right, msr_fb[0].right);
     }
     flush(0);
+    g_guard_latches++;   // 0.5.1q: the overwrite guard's picture count
+    if (g_shared_test == 12 && g_desc_shared) flush(1);   // 0.5.1q GPU test "Shared: idle each picture"
     u32 i = g_pace_n % (PACE_DEPTH + 1);
     g_pace_fence[i] = g_last_fence;
     g_pace_valid[i] = 1;

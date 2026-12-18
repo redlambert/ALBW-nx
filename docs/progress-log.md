@@ -2,6 +2,15 @@
 
 Newest first.
 
+## 2026-12-17: 0.5.1r, the overwrite guard (run021)
+
+- run021 (0.5.1q): the probe found every draw correct in 60 Shared pictures (self-test 23 of 23), and
+  both captures show no flicker for exactly the probe's run. So the drawing is right, and the flicker
+  needs one of the probe's conditions to be absent: the CPU recording the next picture while the GPU
+  still draws the last one, or the specialized shaders
+- 0.5.1r: a guard on every CPU write into GPU memory against unfinished submits, plus GPU test
+  choices to try each probe condition alone
+
 ## 2026-12-17: 0.5.1q, the probe rebuilt (run020)
 
 - run020 (0.5.1p): still flickers. The probe ran during the flicker and logged 0 wrong, because its

@@ -21,8 +21,10 @@ int g_gpu_test_mode;   // switch-test10: 0 off, 1 skip draws, 2 flat pixels (thi
 // 0.5.1l: 6 "No upload waits" (dk_pica.c wait_before_overwrite off, to see the flicker it stops)
 // 0.5.1m: 7 to 10 the Shared tests (dk_pica.c g_shared_test)
 // 0.5.1p: 11 "Draw probe" (dk_pica.c probe_frame), started when the menu closes, runs once
-#define GPU_TEST_N 11
-static const int k_gpu_test_modes[GPU_TEST_N] = {0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11};   // the row's choices, as dkr_set_gpu_test numbers them
+// 0.5.1q: 12 "Shared: idle each picture" (the CPU waits for the GPU at each screen latch), 13 "Shared:
+// general shader" (every draw on the general fragment shader): the two things the probe changed
+#define GPU_TEST_N 13
+static const int k_gpu_test_modes[GPU_TEST_N] = {0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};   // the row's choices, as dkr_set_gpu_test numbers them
 static const char* gpu_test_name(int m) {
     switch (m) {
     case 1: return "Skip draws";
@@ -35,6 +37,8 @@ static const char* gpu_test_name(int m) {
     case 9: return "Shared: both";
     case 10: return "Shared: rebind";
     case 11: return "Draw probe";
+    case 12: return "Shared: idle each picture";
+    case 13: return "Shared: general shader";
     }
     return "Off";
 }

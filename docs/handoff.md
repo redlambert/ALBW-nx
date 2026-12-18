@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-17 (0.5.1q).
+on 2026-12-17 (0.5.1r).
 
 ## What this is
 
@@ -204,15 +204,27 @@ redirected targets (eye reuse), an address map with overlaps (screen buffers, ta
 textures), a timeline of every GPU step (and the main thread's screen reads) of up to 3 pictures with
 findings, in probe_timeline.txt in the run folder. Report lines start "probe:".
 
+0.5.1q run021: two probe runs (pause screen, NPC text box), 30 Shared pictures each: 0 wrong images, 0
+wrong pixels, 0 missing or cut draws, 0 overwrites; self-test caught all 23 checkable planted errors.
+Both captures: no flicker for exactly the probe's run, flicker right before and right after. The probe
+makes the CPU wait for the GPU at every picture (flush(1) at each latch) and runs every draw on the
+general shader; one of those stops the flicker.
+
+0.5.1r (to be uploaded): the overwrite guard (dk_pica.c, guard_write): every CPU write into GPU memory
+(dyn_alloc, desc_img_put) is checked against the spans of submits whose fence has not passed (one
+span per submit, counted on without wrapping). Hits are logged with size, alignment, caller address
+(resolve with the .elf), submit and picture; the 5 s report counts them. GPU test choices 12 "Shared:
+idle each picture" (flush(1) at each latch) and 13 "Shared: general shader" (sh[1] = &g_fsh), to tell
+which of the probe's two changes stops the flicker.
+
 ## Next step
 
-Alec's 0.5.1q session, Texture bindings Shared: the Draw probe at the pause screen (stay 20 s), then
-again with an NPC text box open (20 s). Read the probe report: findings name the draw, what it got,
-from where, and the timeline shows the order of GPU steps that produced it. Fix from that. Then make
-Shared the default and strip the testing code (startup self-tests, hitch lines, layout dumps, the GPU
-test row's Shared tests, the checker, the probe) but keep Draw state Check and the waits from 0.5.1l
-and 0.5.1n. Never make Shared the default without the title screen, pause screen and text boxes
-checked.
+Alec's 0.5.1r session at the pause screen with Shared: Off, then 12, then 13. Guard hits name the
+buffer: fix its ring or fence. Idle stopping it with no guard hits: GPU work of one picture against
+the next with no wait; find the pair (the timeline file shows the order). General shader stopping it:
+the specialized shaders. Then make Shared the default and strip the testing code (startup self-tests,
+hitch lines, layout dumps, the GPU test row's Shared tests, the checker, the probe, the guard) but keep
+Draw state Check and the waits from 0.5.1l and 0.5.1n.
 
 ## Touch menus: what other ports do (researched Dec 2026)
 
