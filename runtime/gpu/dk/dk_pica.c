@@ -77,6 +77,7 @@ static volatile int g_probe_on;
 static DkShader g_fsh_probe;
 static unsigned g_probe_pic;   // the probe's picture number
 static DkGpuAddr g_program_addr;   // the vertex program copy in the dynamic area (declared here for the probe)
+static DkFence g_last_fence;   // the fence after the last submit (declared here for the probe)
 enum { PEV_READ, PEV_WRITE, PEV_BARRIER, PEV_BIND, PEV_IDLE, PEV_SUBMIT, PEV_PRESENT, PEV_PIC, PEV_DRAW };
 static void probe_event(u16 type, u16 sub, const void* a, u32 x);
 #define dkCmdBufBarrier(c, m, i) hz_barrier((c), (m), (i))
@@ -123,6 +124,7 @@ static unsigned g_gp_no;                 // the picture being recorded
 static u64 g_dyn_cycle, g_desc_cycle;    // ring wraps so far
 static u64 g_gp_d0, g_gp_s0;             // where the picture being recorded started
 static unsigned g_guard_hits[2], g_guard_logged, g_guard_pics_checked, g_guard_dropped, g_guard_latches;
+static unsigned g_chunk_guard_hits;   // 0.5.1r: command memory (cmd_add_chunk)
 static u64 g_gp_s1_now(void);   // the slot position counted without wrapping (after the slot code)
 static int guard_pending(GuardPic* g) {
     if (!g->live) return 0;
@@ -400,7 +402,7 @@ static u8 g_cap_pre;
 void dkr_set_gpu_test(int m) {
     g_gpu_test = m == 1 || m == 2 ? m : 0;
     g_upload_wait = m != 6;   // 0.5.1l: "No upload waits"
-    g_shared_test = (m >= 7 && m <= 10) || m == 12 || m == 13 ? m : 0;   // 0.5.1m; 0.5.1q 12 and 13
+    g_shared_test = (m >= 7 && m <= 10) || (m >= 12 && m <= 15) ? m : 0;   // 0.5.1m; 0.5.1q 12, 13; 0.5.1r 14, 15
     g_x.valid = 0;   // 0.5.1q: a kept translation holds the shader the last choice used
     g_gpu_test_pending = m;
     g_x.valid = 0;
@@ -1572,9 +1574,9 @@ void dkr_hz_report(void) {
     g_hz_full = 0;
     g_hz_accesses = 0;
     g_kshared_runs = 0;
-    msr_receipt("  guard (0.5.1q): %u submits checked, overwrites of memory unfinished GPU work needed: %u in the dynamic ring, %u in the descriptor slots; %u spans dropped untracked",
-                g_guard_pics_checked, g_guard_hits[0], g_guard_hits[1], g_guard_dropped);
-    g_guard_pics_checked = g_guard_hits[0] = g_guard_hits[1] = g_guard_dropped = 0;
+    msr_receipt("  guard (0.5.1q): %u submits checked, overwrites of memory unfinished GPU work needed: %u in the dynamic ring, %u in the descriptor slots, %u in command memory; %u spans dropped untracked",
+                g_guard_pics_checked, g_guard_hits[0], g_guard_hits[1], g_chunk_guard_hits, g_guard_dropped);
+    g_guard_pics_checked = g_guard_hits[0] = g_guard_hits[1] = g_guard_dropped = g_chunk_guard_hits = 0;
     memset(g_hz_cnt, 0, sizeof g_hz_cnt);
     if (g_hz_sig_n) {
         char line[512];
@@ -1588,7 +1590,7 @@ void dkr_hz_report(void) {
 
 // ---- 0.5.1p: the draw probe --------------------------------------------------------------------
 // GPU test "Draw probe" (starts as the port menu closes; at least 10 s and 30 Shared pictures, at
-// most 20 s). Every draw uses pica_fsh_probe: the general fragment shader plus a few lines that
+// most 20 s). 0.5.1r: the CPU no longer waits for the GPU at each picture (see PROBE_RING). Every draw uses pica_fsh_probe: the general fragment shader plus a few lines that
 // write, for the draw, the size, middle texel and four quarter texels of each texture it actually
 // sampled, how many fragments it ran, and a mark that it ran at all (pica_fsh.glsl, PROBE). The
 // normal shaders are untouched. A picture is the work between two screen latches of either screen.
@@ -1645,8 +1647,17 @@ static int g_probe_mode, g_probe_saved_shared, g_probe_turn_left;   // mode 0 Pe
 static unsigned g_probe_shared_pics;
 static u64 g_probe_t0, g_probe_pic_t0;
 static unsigned g_probe_forced;   // pictures the probe ended itself (no screen swap for 100 ms, or the draw limit near)
-static ProbeDraw g_pd[PROBE_DRAWS];
+// 0.5.1r: four pictures in flight, each with its own part of the probe buffer and its own fence;
+// a picture is checked once its fence has passed, so the CPU never waits for the GPU (the condition
+// run021 showed the flicker needs). PROBE_PER draws a picture; the shader's index is slot * PROBE_PER + draw.
+#define PROBE_RING 4
+#define PROBE_PER (PROBE_DRAWS / PROBE_RING)
+static ProbeDraw g_pds[PROBE_RING][PROBE_PER];
+static ProbeDraw* g_pd = g_pds[0];      // the picture being recorded
 static u32 g_pd_n, g_pd_over;
+static int g_pslot;                     // its slot
+static struct { int pending, mode; unsigned pic; u32 n, over; u64 d0, s0; DkFence fence; } g_pslots[PROBE_RING];
+static unsigned g_probe_waits;          // pictures the CPU had to wait for (all four slots in flight)
 static ProbeRef g_pref[PROBE_REF_N];      // by (image, setup, content version)
 static ProbeRef g_pref_last[PROBE_REF_N]; // by (image, setup): the last Per draw content, and whether it ever changed
 static ProbeSig g_psig[PROBE_SIG_N];
@@ -1739,14 +1750,14 @@ static void probe_plant(DkResHandle th[4], DkImage* const tex[3], const u32* isl
 static int probe_draw(DkImage* const tex[3], u32 tc, u32 tgt, u32 cva, const DkImage* target, u64 fk, u32 n,
                       const u32* islot, const u32* sslot, const DkImageDescriptor* idesc,
                       u32 voff, u32 vbytes, u32 ioff, u32 ibytes) {
-    u32 id[4] = {g_pd_n < PROBE_DRAWS ? g_pd_n : 0xFFFFFFFFu, 0, 0, 0};
+    u32 id[4] = {g_pd_n < PROBE_PER ? (u32)g_pslot * PROBE_PER + g_pd_n : 0xFFFFFFFFu, 0, 0, 0};
     DkGpuAddr pu = dkMemBlockGetGpuAddr(g_ubo) + 0x1200;   // after the kernels' and the main thread's
     dkCmdBufPushConstants(g_cmd, pu, 256, 0, 16, id);
     DkBufExtents pb = {pu, 256};
     dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 3, &pb, 1);
     DkBufExtents ps = {g_probe_gpu, PROBE_DRAWS * PROBE_STRIDE * 4};
     dkCmdBufBindStorageBuffers(g_cmd, DkStage_Fragment, 0, &ps, 1);
-    if (g_pd_n >= PROBE_DRAWS) { g_pd_over++; g_probe_plant_img = 0; g_probe_plant_skip_next = 0; return 0; }
+    if (g_pd_n >= PROBE_PER) { g_pd_over++; g_probe_plant_img = 0; g_probe_plant_skip_next = 0; return 0; }
     probe_event(PEV_DRAW, (u16)tc, target, tgt);
     ProbeDraw* d = &g_pd[g_pd_n++];
     memset(d, 0, sizeof *d);
@@ -1788,14 +1799,14 @@ static int probe_draw(DkImage* const tex[3], u32 tc, u32 tgt, u32 cva, const DkI
     return d->planted_skip;
 }
 static int probe_unit_on(const ProbeDraw* d, int u) { return u == 3 || ((d->tc >> u) & 1); }
-static void probe_timeline(unsigned pic, const char* why) {
+static void probe_timeline(unsigned pic, int mode, const char* why) {
     if (!g_probe_dir[0] || g_probe_timelines >= 3) return;
     char path[192];
     snprintf(path, sizeof path, "%s/probe_timeline.txt", g_probe_dir);
     FILE* f = fopen(path, "a");
     if (!f) return;
     g_probe_timelines++;
-    fprintf(f, "==== picture %u (%s): %s\n", pic, g_probe_mode ? "Shared" : "Per draw", why);
+    fprintf(f, "==== picture %u (%s): %s\n", pic, mode ? "Shared" : "Per draw", why);
     static const char* tn[] = {"reads", "writes", "barrier", "binds a descriptor set", "GPU idle (CPU waited)", "submit", "present", "picture", "draw"};
     static const char* kn[] = {"draw", "clear", "copy", "VRAM job"};
     u32 total = g_pev_n, first = total > PROBE_EV_N ? total - PROBE_EV_N : 0;
@@ -1817,25 +1828,31 @@ static void probe_timeline(unsigned pic, const char* why) {
     }
     fclose(f);
 }
-// The picture just recorded is done on the GPU (flush(1) before this): check it, learn from it.
-static void probe_picture(void) {
-    int shared = g_probe_mode;
+// A picture whose fence has passed: check it, learn from it.
+static void probe_picture(int slot) {
+    int shared = g_pslots[slot].mode;
+    const ProbeDraw* pd = g_pds[slot];
+    u32 pdn = g_pslots[slot].n, pover = g_pslots[slot].over;
+    unsigned pic = g_pslots[slot].pic;
+    const u32* gbase = g_probe_cpu + (size_t)slot * PROBE_PER * PROBE_STRIDE;
+    // the overwrite checks hold only while neither ring has come round onto this picture since
+    int rings_ok = g_dyn_cycle * DYN_SIZE + g_dyn_pos - g_pslots[slot].d0 < DYN_SIZE && g_gp_s1_now() - g_pslots[slot].s0 < DESC_IMG_N;
     unsigned pic_findings = 0, ran = 0;
     char why[160] = "";
-    for (u32 i = 0; i < g_pd_n; i++) {
-        ProbeDraw* d = &g_pd[i];
-        const u32* g = g_probe_cpu + i * PROBE_STRIDE;
+    for (u32 i = 0; i < pdn; i++) {
+        const ProbeDraw* d = &pd[i];
+        const u32* g = gbase + i * PROBE_STRIDE;
         int did_run = g[15] == i + 1;
         u32 frags = did_run ? g[14] : 0;
         if (d->cva != d->tgt) g_pt[shared].redirected++;
         // overwritten after it was written (the GPU is idle now; a change means the CPU wrote it again)
-        if (shared) for (int u = 0; u < 4; u++) {
+        if (shared && rings_ok) for (int u = 0; u < 4; u++) {
             u64 now = hash_bytes(g_desc_cpu + (size_t)d->islot[u] * sizeof(DkImageDescriptor), sizeof(DkImageDescriptor));
             if (now != d->dh[u]) { g_pt[1].overwritten_slot++; pic_findings++; if (!why[0]) snprintf(why, sizeof why, "draw %u slot %u overwritten", i, d->islot[u]); }
         }
-        if (d->vbytes && hash_bytes(g_dyn_cpu + d->voff, d->vbytes) != d->vh) { g_pt[shared].overwritten_vtx++; pic_findings++; if (!why[0]) snprintf(why, sizeof why, "draw %u vertex bytes overwritten", i); }
-        if (d->ibytes && hash_bytes(g_dyn_cpu + d->ioff, d->ibytes) != d->ih) { g_pt[shared].overwritten_idx++; pic_findings++; if (!why[0]) snprintf(why, sizeof why, "draw %u index bytes overwritten", i); }
-        if (i == 0 || d->poff != g_pd[i - 1].poff) {
+        if (rings_ok && d->vbytes && hash_bytes(g_dyn_cpu + d->voff, d->vbytes) != d->vh) { g_pt[shared].overwritten_vtx++; pic_findings++; if (!why[0]) snprintf(why, sizeof why, "draw %u vertex bytes overwritten", i); }
+        if (rings_ok && d->ibytes && hash_bytes(g_dyn_cpu + d->ioff, d->ibytes) != d->ih) { g_pt[shared].overwritten_idx++; pic_findings++; if (!why[0]) snprintf(why, sizeof why, "draw %u index bytes overwritten", i); }
+        if (rings_ok && (i == 0 || d->poff != pd[i - 1].poff)) {
             if (hash_bytes(g_dyn_cpu + d->poff, (4096 + 128) * 4) != d->ph) { g_pt[shared].overwritten_prog++; pic_findings++; if (!why[0]) snprintf(why, sizeof why, "draw %u vertex program copy overwritten", i); }
         }
         // fragments: missing or cut against Per draw's view of the same draw
@@ -1859,7 +1876,7 @@ static void probe_picture(void) {
                         char t[96];
                         hz_name(d->target, t, sizeof t);
                         msr_receipt("probe: shared picture %u draw %u into %s (pixel shader %016llX, %u vertices) %s: %u fragments, Per draw made %u to %u for the same draw",
-                                    g_probe_pic, i, t, (unsigned long long)d->fk, d->n, missing ? "MADE NO FRAGMENTS" : "CUT SHORT", frags, ps->min_frag, ps->max_frag);
+                                    pic, i, t, (unsigned long long)d->fk, d->n, missing ? "MADE NO FRAGMENTS" : "CUT SHORT", frags, ps->min_frag, ps->max_frag);
                     }
                 }
             } else if (d->planted_skip) { g_pplant.skip_total++; g_pplant.skip_unchecked++; }
@@ -1885,7 +1902,7 @@ static void probe_picture(void) {
                         char a[160];
                         probe_img_desc(d->tex[u], a, sizeof a);
                         msr_receipt("probe: per draw picture %u draw %u unit %d: %s sampled %ux%u, earlier %ux%u (Per draw disagreeing with itself)",
-                                    g_probe_pic, i, u, a, size >> 16, size & 0xFFFF, lr->size >> 16, lr->size & 0xFFFF);
+                                    pic, i, u, a, size >> 16, size & 0xFFFF, lr->size >> 16, lr->size & 0xFFFF);
                     }
                     lr->seen++;
                 }
@@ -1939,11 +1956,11 @@ static void probe_picture(void) {
             if (got) {
                 probe_img_desc(got, b, sizeof b);
                 for (int j = (int)i - 1; j >= 0 && from < 0; j--)
-                    for (int v = 0; v < 4; v++) if (g_pd[j].tex[v] == got) { from = j; break; }
+                    for (int v = 0; v < 4; v++) if (pd[j].tex[v] == got) { from = j; break; }
             }
             ProbeRef* ref = cr && cr->seen ? cr : lr;
             msr_receipt("probe: shared picture %u draw %u into %s (pixel shader %016llX)%s unit %d: %s. Meant %s; Per draw saw %ux%u %08X/%08X; sampled %ux%u %08X/%08X",
-                        g_probe_pic, i, t, (unsigned long long)d->fk, d->cva != d->tgt ? " (target redirected)" : "", u,
+                        pic, i, t, (unsigned long long)d->fk, d->cva != d->tgt ? " (target redirected)" : "", u,
                         bad_image ? "WRONG IMAGE" : bad_pixels ? "WRONG PIXELS (same content version)" : "WRONG PIXELS (texture Per draw always saw the same)",
                         a, ref ? ref->size >> 16 : 0, ref ? ref->size & 0xFFFF : 0, ref ? ref->center : 0, ref ? ref->hash : 0,
                         size >> 16, size & 0xFFFF, center, hash);
@@ -1954,16 +1971,16 @@ static void probe_picture(void) {
         }
     }
     g_pt[shared].pics++;
-    g_pt[shared].draws += g_pd_n;
+    g_pt[shared].draws += pdn;
     g_pt[shared].ran += ran;
     if (shared) g_probe_shared_pics++;
-    if (pic_findings) probe_timeline(g_probe_pic, why);
-    if (pic_findings || g_probe_pic % 30 == 0)
+    if (pic_findings) probe_timeline(pic, shared, why);
+    if (pic_findings || pic % 30 == 0)
         msr_receipt("probe: picture %u (%s): %u draws (%u past the limit), %u ran pixels, %u findings%s%s",
-                    g_probe_pic, shared ? "Shared" : "Per draw", g_pd_n, g_pd_over, ran, pic_findings, why[0] ? ", first: " : "", why);
+                    pic, shared ? "Shared" : "Per draw", pdn, pover, ran, pic_findings, why[0] ? ", first: " : "", why);
 }
 static void probe_begin_picture(void) {
-    memset(g_probe_cpu, 0, PROBE_DRAWS * PROBE_STRIDE * 4);   // the GPU is idle (flush(1) before)
+    g_pd = g_pds[g_pslot];   // the slot is free and its part of the buffer cleared (probe_collect)
     g_pd_n = 0;
     g_pd_over = 0;
     g_probe_prev_tex0 = 0;
@@ -1973,6 +1990,19 @@ static void probe_begin_picture(void) {
     g_desc_bound = 0;
     probe_event(PEV_PIC, (u16)g_probe_mode, 0, g_probe_pic);
     g_probe_pic_t0 = msr_now_ns();
+    g_pslots[g_pslot].d0 = g_dyn_cycle * DYN_SIZE + g_dyn_pos;
+    g_pslots[g_pslot].s0 = g_gp_s1_now();
+}
+// Check the pictures whose fence has passed (wait: also the ones still in flight), oldest first.
+static void probe_collect(int wait) {
+    for (int k = 1; k <= PROBE_RING; k++) {
+        int sl = (g_pslot + k) % PROBE_RING;   // the oldest first
+        if (!g_pslots[sl].pending) continue;
+        if (dkFenceWait(&g_pslots[sl].fence, wait ? -1 : 0) != DkResult_Success) continue;
+        probe_picture(sl);
+        memset(g_probe_cpu + (size_t)sl * PROBE_PER * PROBE_STRIDE, 0, PROBE_PER * PROBE_STRIDE * 4);   // the GPU is done with it
+        g_pslots[sl].pending = 0;
+    }
 }
 static u32 probe_tex_bytes(u32 fmt, u32 w, u32 h) {
     static const u8 bits[16] = {32, 24, 16, 16, 16, 16, 16, 8, 8, 8, 4, 4, 4, 8, 0, 0};
@@ -2040,7 +2070,7 @@ static void probe_frame(int screen);
 // when no screen swapped for 100 ms or the draw limit is near, so a scene where the game stops
 // swapping (a still pause screen) neither stalls the probe nor overflows it.
 static void probe_safe_point(void) {
-    if (g_pd_n >= PROBE_DRAWS - 96 || msr_now_ns() - g_probe_pic_t0 > 100000000ull) {
+    if (g_pd_n >= PROBE_PER - 64 || msr_now_ns() - g_probe_pic_t0 > 100000000ull) {
         g_probe_forced++;
         probe_frame(-1);
     }
@@ -2066,7 +2096,11 @@ static void probe_frame(int screen) {
         g_probe_forced = 0;
         g_probe_mode = 0;
         g_probe_turn_left = PROBE_TURN;
-        flush(1);
+        g_probe_waits = 0;
+        flush(1);   // once, at the start: the buffer is cleared with the GPU idle
+        memset(g_probe_cpu, 0, PROBE_DRAWS * PROBE_STRIDE * 4);
+        memset(g_pslots, 0, sizeof g_pslots);
+        g_pslot = 0;
         probe_begin_picture();
         g_probe_t0 = msr_now_ns();
         g_probe_on = 1;
@@ -2075,20 +2109,34 @@ static void probe_frame(int screen) {
     }
     if (!g_probe_on) return;
     probe_event(PEV_SUBMIT, (u16)screen, 0, 0);
-    flush(1);   // the picture is done on the GPU, and its writes are visible (deko3d flushes L2 at each submit)
-    probe_picture();
+    if (screen < 0) flush(0);   // a latch has flushed already; the probe's own boundary submits here
+    // the picture is in flight: check it once its fence passes (deko3d flushes L2 at each submit)
+    g_pslots[g_pslot].pending = 1;
+    g_pslots[g_pslot].mode = g_probe_mode;
+    g_pslots[g_pslot].pic = g_probe_pic;
+    g_pslots[g_pslot].n = g_pd_n;
+    g_pslots[g_pslot].over = g_pd_over;
+    g_pslots[g_pslot].fence = g_last_fence;
     g_probe_pic++;
+    probe_collect(0);
     u64 el = msr_now_ns() - g_probe_t0;
     if ((el >= PROBE_MIN_NS && g_probe_shared_pics >= PROBE_MIN_SHARED) || el >= PROBE_MAX_NS) {
+        probe_collect(1);   // the last pictures in flight
         g_probe_on = 0;
         g_desc_shared = g_probe_saved_shared;
         g_x.valid = 0;
         g_desc_bound = 0;
-        msr_receipt("probe: done after %.1f s (%u pictures ended by the probe itself: no screen swap for 100 ms, or the draw limit near)", el / 1e9, g_probe_forced);
+        msr_receipt("probe: done after %.1f s (%u pictures ended by the probe itself: no screen swap for 100 ms, or the draw limit near; the CPU waited for the GPU %u times, only when four pictures were in flight)", el / 1e9, g_probe_forced, g_probe_waits);
         probe_report();
         return;
     }
     if (--g_probe_turn_left <= 0) { g_probe_mode ^= 1; g_probe_turn_left = PROBE_TURN; }
+    g_pslot = (g_pslot + 1) % PROBE_RING;
+    if (g_pslots[g_pslot].pending) {   // all four in flight: wait for the oldest (rare; pacing keeps two)
+        g_probe_waits++;
+        dkFenceWait(&g_pslots[g_pslot].fence, -1);
+        probe_collect(0);
+    }
     probe_begin_picture();
 }
 
@@ -2228,12 +2276,24 @@ static u8 g_chunk_pending[CMD_CHUNKS];
 static u32 g_chunk_next, g_list_chunks[CMD_CHUNKS], g_list_n;
 static DkFence g_seg_fence[DYN_SEGS];
 static u8 g_seg_pending[DYN_SEGS];
-static DkFence g_last_fence;
 
+static unsigned g_chunk_list[CMD_CHUNKS];   // 0.5.1r: the list (g_flushes + 1) a chunk was last added to
 static void cmd_add_chunk(void) {
     u32 c = g_chunk_next;
     g_chunk_next = (c + 1) % CMD_CHUNKS;
     if (g_chunk_pending[c]) { dkFenceWait(&g_chunk_fence[c], -1); g_chunk_pending[c] = 0; }
+    // 0.5.1r: the overwrite guard for command memory. A chunk the current list already holds, or
+    // one that was in a list beyond the ones tracked (g_list_chunks full), is about to be written
+    // over with no wait for the GPU.
+    if (g_chunk_list[c] == g_flushes + 1) {
+        g_chunk_guard_hits++;
+        if (g_guard_logged < 40) { g_guard_logged++; msr_receipt("guard: OVERWRITE: command memory chunk %u reused inside its own list (list %u)", c, g_flushes); }
+    }
+    g_chunk_list[c] = g_flushes + 1;
+    if (g_list_n >= CMD_CHUNKS) {
+        g_chunk_guard_hits++;
+        if (g_guard_logged < 40) { g_guard_logged++; msr_receipt("guard: OVERWRITE risk: list %u holds more chunks than are tracked; chunk %u gets no fence", g_flushes, c); }
+    }
     dkCmdBufAddMemory(g_cmd, g_cmdmem, c * CMD_CHUNK, CMD_CHUNK);
     if (g_list_n < CMD_CHUNKS) g_list_chunks[g_list_n++] = c;
 }
@@ -2243,6 +2303,7 @@ static u64 g_t_flush;
 static void flush_body(int wait);
 static void flush(int wait) { led_add(LED_FLUSHES, 1); u64 t0 = armGetSystemTick(); flush_body(wait); g_t_flush += armGetSystemTick() - t0; }
 static void flush_body(int wait) {
+    if (g_shared_test == 14 && g_desc_shared) wait = 1;   // 0.5.1r GPU test "Shared: idle each submit"
     ts_mark(TS_NONE);   // the end of the list's last segment
     u64 lk0 = armTicksToNs(armGetSystemTick());
     mutexLock(g_qlock);
@@ -3260,6 +3321,10 @@ static int dk_draw(int indexed) {
         g_cap_pre |= CAP_PRE_BARRIER;
         g_tex_written = 0;
         g_tex_waits++;
+    }
+    if (shared && g_shared_test == 15) {   // 0.5.1r GPU test "Shared: GPU wait at each batch": the GPU, not the CPU, waits
+        static unsigned seen = ~0u;
+        if (seen != g_flushes) { seen = g_flushes; dkCmdBufBarrier(g_cmd, DkBarrier_Full, 0); }
     }
     if (shared && g_shared_test) {   // 0.5.1m: see g_shared_test
         int st = g_shared_test;

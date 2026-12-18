@@ -2,6 +2,13 @@
 
 Newest first.
 
+## 2026-12-17: 0.5.1s, the probe without waits, the waits split (gap check of 0.5.1r)
+
+- 0.5.1r's gap: if idling stopped the flicker with the guard quiet, nothing would name the work
+  involved; and its idle test changed two things (the CPU racing ahead, the GPU running one batch
+  into the next). 0.5.1s: the probe checks pictures after their fences (no waits), tests 14 and 15
+  split the two effects, and the guard covers command memory
+
 ## 2026-12-17: 0.5.1r, the overwrite guard (run021)
 
 - run021 (0.5.1q): the probe found every draw correct in 60 Shared pictures (self-test 23 of 23), and

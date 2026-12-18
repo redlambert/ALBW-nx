@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-17 (0.5.1r).
+on 2026-12-17 (0.5.1s).
 
 ## What this is
 
@@ -217,14 +217,22 @@ span per submit, counted on without wrapping). Hits are logged with size, alignm
 idle each picture" (flush(1) at each latch) and 13 "Shared: general shader" (sh[1] = &g_fsh), to tell
 which of the probe's two changes stops the flicker.
 
+0.5.1s (to be uploaded), after a gap check of 0.5.1r: the probe no longer makes the CPU wait (four
+pictures in flight, each checked once its fence passes: PROBE_RING, probe_collect), so it watches
+the flicker's own conditions; GPU test 14 "Shared: idle each submit" (CPU waits after every flush)
+and 15 "Shared: GPU wait at each batch" (a full barrier at each list's first Shared draw, the CPU
+does not wait), to split 12's two effects; the guard also covers command memory chunks.
+
 ## Next step
 
-Alec's 0.5.1r session at the pause screen with Shared: Off, then 12, then 13. Guard hits name the
-buffer: fix its ring or fence. Idle stopping it with no guard hits: GPU work of one picture against
-the next with no wait; find the pair (the timeline file shows the order). General shader stopping it:
-the specialized shaders. Then make Shared the default and strip the testing code (startup self-tests,
-hitch lines, layout dumps, the GPU test row's Shared tests, the checker, the probe, the guard) but keep
-Draw state Check and the waits from 0.5.1l and 0.5.1n.
+Alec's 0.5.1s session at the pause screen with Shared: Off, then 12, 14, 15, 13, then the Draw probe.
+Reading it: guard hits name the buffer (fix its ring or fence). 15 stopping the flicker: GPU-side
+ordering between batches, no CPU write involved. Only 12 or 14 stopping it: a CPU write while the GPU
+is busy (the guard should name it). 13 stopping it: the specialized shaders. The probe, now with no
+waits, names the wrong draws if the general shader does not hide the flicker. Then make Shared the
+default and strip the testing code (startup self-tests, hitch lines, layout dumps, the GPU test
+row's Shared tests, the checker, the probe, the guard) but keep Draw state Check and the waits from
+0.5.1l and 0.5.1n.
 
 ## Touch menus: what other ports do (researched Dec 2026)
 
