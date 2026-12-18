@@ -65,6 +65,10 @@ static void hz_init(const DkImage* img, DkMemBlock mem, u32 off, u32 size);
 static void hz_barrier(DkCmdBuf c, DkBarrier m, uint32_t inv);
 static void hz_bind_set(DkCmdBuf c);
 static void hz_idle(void);
+// 0.5.1p: VRAM jobs put their descriptors in the shared set, as MSR-nx does (see kernel_ex)
+static void desc_reserve(u32 n);
+static u32 desc_img_put(const DkImageDescriptor* d);
+static int desc_smp_get(const DkSamplerDescriptor* d);
 enum { HZ_DRAW, HZ_CLEAR, HZ_COPY, HZ_JOB };
 static void hz_access(const DkImage* img, int write, int kind, u32 tgt, u32 dn, u64 key);
 static unsigned g_hz_draw_n;   // draws this frame
@@ -551,6 +555,7 @@ static int ts_kind_of(int k) {
 // kernel() with its two storage buffers given (test12's pictures): b0 is Vram (LDW, STW), b1 Out.
 static void kernel_ex(int k, const u32 q[16], u32 n, const DkImage* src, const DkImage* dst, DkGpuAddr b0, u32 n0, DkGpuAddr b1, u32 n1);
 static unsigned g_kernel_runs;   // 0.5.1: a kernel binds its own descriptor set, so a kept draw state may not follow one
+static unsigned g_kshared_runs;  // 0.5.1p: kernels that used the shared set (per report)
 static void kernel(int k, const u32 q[16], u32 n, const DkImage* src, const DkImage* dst) {
     kernel_ex(k, q, n, src, dst, g_vram_gpu, VRAM_SIZE, k == K_DUMP ? g_rb_gpu : g_vram_gpu, k == K_DUMP ? RB_SIZE : VRAM_SIZE);
 }
@@ -558,6 +563,11 @@ static void kernel_ex(int k, const u32 q[16], u32 n, const DkImage* src, const D
     if (!n) return;
     g_vram_ops[k]++;
     g_kernel_runs++;
+    // 0.5.1p: with Shared, the job's descriptors go into the shared set's next slots, as MSR-nx does,
+    // so the set is never swapped for one of the job's own between draws. Room is made before the
+    // barrier: making room may submit the list, and the barrier belongs in the new one.
+    int kshared = (src || dst) && g_desc_shared && g_desc_mem;
+    if (kshared) desc_reserve(2);
     ts_mark(TS_V_WAIT);
     gpu_barrier();   // what earlier draws and kernels wrote is visible
     ts_mark(ts_kind_of(k));
@@ -569,7 +579,46 @@ static void kernel_ex(int k, const u32 q[16], u32 n, const DkImage* src, const D
     dkCmdBufBindUniformBuffers(g_cmd, DkStage_Compute, 0, &ub, 1);
     DkBufExtents sb[2] = {{b0, n0}, {b1, n1}};
     dkCmdBufBindStorageBuffers(g_cmd, DkStage_Compute, 0, sb, 2);
-    if (src || dst) {   // image descriptor 0 the source (a texture), 1 the destination (an image)
+    int ksmp = -1;
+    if (kshared) {
+        DkSampler smp;
+        dkSamplerDefaults(&smp);
+        DkSamplerDescriptor sdk;
+        dkSamplerDescriptorInitialize(&sdk, &smp);
+        ksmp = desc_smp_get(&sdk);   // -1: the sampler table is full, the job binds a set of its own
+    }
+    if (kshared && ksmp >= 0) {   // 0.5.1p: the shared set, as MSR-nx
+        DkImageDescriptor idk[2];
+        DkImageView iv;
+        dkImageViewDefaults(&iv, src ? src : dst);
+        dkImageDescriptorInitialize(&idk[0], &iv, false, false);
+        dkImageViewDefaults(&iv, dst ? dst : src);
+        dkImageDescriptorInitialize(&idk[1], &iv, false, false);
+        u32 s0 = desc_img_put(&idk[0]);
+        u32 s1 = desc_img_put(&idk[1]);
+        g_desc_written += 2;
+        if (g_desc_inval) {
+            dkCmdBufBarrier(g_cmd, DkBarrier_None, DkInvalidateFlags_Descriptors);
+            g_desc_inval = 0;
+        }
+        if (!g_desc_bound) {
+            DkGpuAddr pool = dkMemBlockGetGpuAddr(g_desc_mem);
+            dkCmdBufBindImageDescriptorSet(g_cmd, pool, DESC_IMG_N);
+            g_cap_pre |= CAP_PRE_SET;
+            dkCmdBufBindSamplerDescriptorSet(g_cmd, pool + DESC_IMG_N * sizeof(DkImageDescriptor), DESC_SMP_N);
+            g_desc_bound = 1;
+        }
+        if (src) {
+            DkResHandle th = dkMakeTextureHandle(s0, (u32)ksmp);
+            dkCmdBufBindTextures(g_cmd, DkStage_Compute, 0, &th, 1);
+        }
+        if (dst) {
+            DkResHandle ih = dkMakeImageHandle(s1);
+            dkCmdBufBindImages(g_cmd, DkStage_Compute, 0, &ih, 1);
+        }
+        g_kshared_runs++;
+    }
+    else if (src || dst) {   // image descriptor 0 the source (a texture), 1 the destination (an image)
         u32 doff = dyn_alloc(2 * sizeof(DkImageDescriptor) + sizeof(DkSamplerDescriptor), 64);
         DkImageDescriptor* id = (DkImageDescriptor*)(g_dyn_cpu + doff);
         DkSamplerDescriptor* sd = (DkSamplerDescriptor*)(g_dyn_cpu + doff + 2 * sizeof(DkImageDescriptor));
@@ -1311,7 +1360,7 @@ typedef struct {
 static HzImg g_hz[HZ_TAB];
 static unsigned g_hz_e = 1, g_hz_b = 1;   // the stretch, the set binds
 static HzImg* g_hz_touched[512];
-static unsigned g_hz_touched_n, g_hz_full;   // g_hz_full: images not tracked, the list full (per report)
+static unsigned g_hz_touched_n, g_hz_full, g_hz_accesses;   // g_hz_accesses: per report, proof the checker ran   // g_hz_full: images not tracked, the list full (per report)
 static unsigned g_hz_cnt[2][4];           // per report: [no set bind, a set bind between][read after write, write after read, write after write, same draw]
 #define HZ_SIG_N 96
 static u64 g_hz_sig[HZ_SIG_N];
@@ -1376,6 +1425,7 @@ static void hz_access(const DkImage* img, int write, int kind, u32 tgt, u32 dn, 
     if (!img) return;
     HzImg* me = hz_find(img, 1);
     if (!me) return;
+    g_hz_accesses++;
     if (me->touch_e != g_hz_e) {
         if (g_hz_touched_n < 512) { me->touch_e = g_hz_e; g_hz_touched[g_hz_touched_n++] = me; }
         else g_hz_full++;
@@ -1431,9 +1481,11 @@ static void hz_access(const DkImage* img, int write, int kind, u32 tgt, u32 dn, 
 // the 5 s report (main_nx.c)
 void dkr_hz_report(void) {
     unsigned (*c)[4] = g_hz_cnt;
-    msr_receipt("  hazards (0.5.1o checker): no wait between: %u read after write, %u write after read, %u write after write, %u in one draw; only a set bind between: %u, %u, %u, %u; %u kinds seen so far; %u accesses not compared (list full)",
-                c[0][0], c[0][1], c[0][2], c[0][3], c[1][0], c[1][1], c[1][2], c[1][3], g_hz_sig_n, g_hz_full);
+    msr_receipt("  hazards (0.5.1o checker): no wait between: %u read after write, %u write after read, %u write after write, %u in one draw; only a set bind between: %u, %u, %u, %u; %u kinds seen so far; %u accesses not compared (list full); %u accesses checked; %u VRAM jobs used the shared set",
+                c[0][0], c[0][1], c[0][2], c[0][3], c[1][0], c[1][1], c[1][2], c[1][3], g_hz_sig_n, g_hz_full, g_hz_accesses, g_kshared_runs);
     g_hz_full = 0;
+    g_hz_accesses = 0;
+    g_kshared_runs = 0;
     memset(g_hz_cnt, 0, sizeof g_hz_cnt);
     if (g_hz_sig_n) {
         char line[512];
@@ -2307,7 +2359,9 @@ static int dk_draw(int indexed) {
     unsigned f_entry = g_flushes;
     int fast = eligible && g_xlate_mode == 1;
     // the values (textures, combiner constants, lights) too: then nothing is derived again
-    int vals_same = fast && g_x.valv == pica_value_version && g_reuse_test != 1;
+    // 0.5.1p: with Shared, every draw gets fresh slots, as in MSR-nx (no kept values: the Shared
+    // flicker drew with the wrong textures, run017 capture)
+    int vals_same = fast && g_x.valv == pica_value_version && g_reuse_test != 1 && !(g_desc_shared && g_desc_mem);
     if (vals_same && g_x.kruns != g_kernel_runs) { vals_same = 0; g_kept_kernel++; }   // 0.5.1, see Xlate.kruns
 
     // ---- phase A: everything that may flush (surface and texture uploads, readbacks)

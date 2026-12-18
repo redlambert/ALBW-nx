@@ -2,6 +2,18 @@
 
 Newest first.
 
+## 2026-12-17: 0.5.1p, Shared as in MSR-nx (run018, run019, pause menu capture)
+
+- run018, run019: the checker saw no image clashes; GPU sync Safe and Graphics thread Off did not
+  stop the Shared flicker
+- The pause menu capture: flicker frames draw some elements with the wrong texture (letters as red
+  blobs, the dim overlay and a button frame gone, text cut off), never torn pictures
+- MSR-nx (same shared set, no flicker) differs in two ways: no kept values (every draw writes fresh
+  slots) and kernels use the shared set. ALBW-nx reused the draw before's slots (vals_same) and its
+  kernels bound a set of their own, so the shared set was bound again after each one. 0.5.1p does as
+  MSR-nx: vals_same is never set under Shared, and kernel_ex puts its two descriptors in the shared
+  set (room made before its first barrier, since making room may submit the list)
+
 ## 2026-12-16: 0.5.1o, a hazard checker for the Shared flicker (run016, run017)
 
 - run017 (0.5.1n): Shared brought the title screen flicker back. While Shared was on the clear
