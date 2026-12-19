@@ -2,6 +2,15 @@
 
 Newest first.
 
+## 2026-12-19: 0.5.1y, the suspect test (run029)
+
+- run029 (0.5.1x): Dekopon rules differed in 8 of 8 checks, flicker unchanged by eye; Shared 0.2% late
+  pictures against Per draw 3.0%. Saved pictures: single letters and UI pieces missing whole, background
+  intact, in the render target itself
+- A table of every suspect with its status now lives in handoff.md
+- 0.5.1y: 15 checks, each recording with one suspect changed (draw settings, depth and stencil, flat UI,
+  light tables, all waits, native size, and controls), ending in a verdict per row
+
 ## 2026-12-19: 0.5.1x, Dekopon rules against Per draw, and pictures of the difference (run027, run028)
 
 - run027 (0.5.1v again): the CPU read 1020 MHz (1683 in run023 and run024, 1224 in run025 and run026)

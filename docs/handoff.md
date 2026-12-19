@@ -354,13 +354,64 @@ cache refreshed when the render target changes or a draw samples its bound targe
   textures, 1 copy snapshots, 2 VRAM, 3 screen pictures, 4 scaled screen pictures, 5 readback, 6
   uniforms (when all exist)
 
+run029 (0.5.1x): Dekopon rules differed in all 8 checks; Alec saw the flicker unchanged. Late pictures:
+Per draw 3.0% (0.8% without one busy turn), Shared with Dekopon rules 0.2%. The saved pictures (file
+select) show the flicker itself: single letters and small UI pieces missing whole, the background
+intact, no garbage, no older picture. "New file" came out "ile" and "Ne  i"; part of the gold highlight
+frame; the "1" diamond and the round face icon by "Kakariko". The render target itself is wrong, not
+only its VRAM copy. Note: "draw writes depth target" in check samples only means a depth buffer is
+attached (hz_access logs it whenever ds is bound), not that depth is tested or written.
+
+### Suspects (keep this table up to date every round)
+
+| # | Possible cause | Status | Evidence |
+|---|---|---|---|
+| 1 | Per-draw values (uniform block) | Ruled out | fix 3, run028 |
+| 2 | Vertex and index data | Ruled out | dk_draw: fresh ring memory every draw |
+| 3 | Vertex program copy | Ruled out | fresh ring memory when it changes |
+| 4 | Texture descriptors and samplers | Ruled out | 0.5.1s plain wait fixes, cache refresh alone does not; run029 refresh each draw did not |
+| 5 | Copy and upload ordering | Ruled out | Dekopon rules, run029 |
+| 6 | Saving the picture to VRAM | Ruled out | the render target itself is wrong (run029 pictures) |
+| 7 | Overwrites of memory the GPU still needs | Ruled out | guard 0 hits |
+| 8 | Several submits per picture | Ruled out | idle each submit, 0.5.1s |
+| 9 | Eye reuse, skip unseen work, HD textures | Ruled out | off |
+| 10 | Letter texture contents | Partly | copies rare; VRAM-converted textures not checked. 0.5.1y: flat UI |
+| 11 | VRAM conversion jobs | Partly | waits in code, never tested. 0.5.1y: all waits |
+| 12 | Render target clears and switches | Partly | waits exist, never tested. 0.5.1y: all waits |
+| 13 | Light tables image | Not checked | 0.5.1y: light tables stand-in, flat UI |
+| 14 | Depth test | Not checked | 0.5.1y: no depth/stencil, and logged |
+| 15 | Stencil test | Not checked | 0.5.1y: no depth/stencil, and logged |
+| 16 | Draw settings skipped by kept draw states | Not checked | 0.5.1 clue: Draw state Full or State uploads Every draw stopped it. 0.5.1y: draw settings |
+| 17 | Texture handles | Not checked | 0.5.1y: flat UI |
+| 18 | Scissor and viewport | Not checked | 0.5.1y: draw settings |
+| 19 | Blend and color write | Not checked | 0.5.1y: draw settings |
+| 20 | Alpha test | Ruled out | its values travel with #1 |
+| 21 | Stale caches of any kind | Ruled out | 0.5.1s |
+| 22 | Pixel shader code changing in use | Ruled out | compiled shaders are append-only |
+| 23 | The game itself | Ruled out | Per draw never flickers |
+| 24 | Resolution scaler | Not checked | 0.5.1y: native-size controls |
+| 25 | deko3d's own waits | Not testable directly | what is left if every other row is ruled out |
+
+0.5.1y (to be uploaded): the suspect test replaces the rotation (rot_picture, at the end of dk_pica.c).
+From 20 s, a check about every 12 s, 15 in all (k_sw_plan): control, draw settings, no depth/stencil,
+flat UI, light tables, all waits, twice; then 3 controls at native size (g_scale_req 2, 5 s to settle),
+then the scaler and Texture bindings back to the menu's choices. Shared throughout, Dekopon rules and
+fixes 2 and 3 off. g_sv is the change, applied only while g_chk_rec (SV()): SV_REBIND sets g_state_valid
+and g_x.valid to 0 at each draw and builds every translation (xm 0), so every setting and uniform is
+bound again (the set is not rebound, which would wait); SV_NODEPTH and SV_FLAT bind a changed depth
+state or the flat pixel shader for UI draws after the state block (sv_override makes the next draw bind
+everything again); SV_LUT gives unlit draws g_lut_stand (never written) for unit 3 and disabled units;
+SV_WAITS makes gpu_barrier, wait_before_overwrite and the clear wait ignore g_clean. Every recorded
+picture logs its UI draws' depth test, depth write and stencil use ("check: suspect test N"). Pictures
+saved once per suspect kind. At the end, "suspects:" lines give each row RULED OUT, CAUSE, or NO RESULT.
+On-screen label "Test N/15: ...". CHK_CHECKS 24. Label 512 wide.
+
 ## Next step
 
-Read the "rotation:" lines, the "Dekopon rules (0.5.1x)" counts and what Alec saw under each label. If
-Dekopon rules held in every check, Alec saw no flicker under it, and it plays at least as well as Per
-draw: make it the Shared default and work out which of its rules is needed (each can be turned off in
-turn). If it failed: look at the checkN_wrong and checkN_right pictures (wrong letters, missing pieces,
-or an older picture) before planning anything.
+Read the "suspects:" lines and the per-check depth and stencil counts. A row marked CAUSE: build the fix
+around that change (only for the draws that need it) and confirm with Alec's eyes. Every row ruled out:
+row #25 or two causes at once; tell Alec plainly and settle on Per draw unless a two-change test is
+agreed. Keep the suspects table current.
 
 Testing code to strip in the clean release: startup self-tests, hitch lines, layout dumps, GPU test row
 Shared tests 7 to 15, the hazard checker, the draw probe and its shader job, the overwrite guard, the

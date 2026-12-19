@@ -168,6 +168,34 @@ static int g_render_pending;   // a draw recorded since the last Full or Primiti
 static unsigned g_dkr_prim, g_dkr_nop, g_dkr_desc, g_dkr_fb;   // per report
 static void xfer_pre(void);
 static void xfer_post(void);
+// 0.5.1y: the suspect test. Each check records its picture with one suspect changed (g_sv, only while
+// recording) and replays it against the full-wait reference: a change that makes every replay right
+// while the unchanged pictures keep differing names the cause; one that still differs is ruled out.
+// The rows are the numbered suspects in docs/handoff.md.
+enum { SV_NONE, SV_CTRL, SV_REBIND, SV_NODEPTH, SV_FLAT, SV_LUT, SV_WAITS, SV_NATIVE, SV_KINDS };
+static int g_sv;   // the change for the picture being recorded (and its check), 0 none
+#define SV(v) (g_chk_rec && g_sv == (v))
+static unsigned g_sv_ui_n, g_sv_ui_depth, g_sv_ui_dwrite, g_sv_ui_stencil, g_sv_ui_flat, g_sv_ui_nodepth, g_sv_lut_swaps;
+static DkDepthStencilState g_last_dss;   // what the GPU has bound now (a kept draw state binds nothing)
+static int g_dss_have;
+static DkImage g_lut_stand;   // SV_LUT: an image of the light tables' size that nothing ever writes
+// the suspect test's plan, names and state (driven by rot_picture, at the end of this file)
+#define SW_GAP_NS 12000000000ull
+#define SW_SCALE_SETTLE_NS 5000000000ull
+static const u8 k_sw_plan[] = {SV_CTRL, SV_REBIND, SV_NODEPTH, SV_FLAT, SV_LUT, SV_WAITS,
+                               SV_CTRL, SV_REBIND, SV_NODEPTH, SV_FLAT, SV_LUT, SV_WAITS,
+                               SV_NATIVE, SV_NATIVE, SV_NATIVE};
+#define SW_N ((int)sizeof k_sw_plan)
+static const char* const k_sv_short[SV_KINDS] = {"none", "control", "draw settings", "no depth/stencil", "flat UI", "light tables", "all waits", "native size"};
+static const char* const k_sv_long[SV_KINDS] = {"none", "nothing changed (control)", "every draw setting derived and bound again on every draw",
+    "depth and stencil off for UI and text draws", "UI and text drawn in flat color, no texture", "unlit draws given a stand-in for the light tables",
+    "the waits around VRAM jobs, uploads and clears always issued", "native size, nothing changed"};
+static const char* const k_sv_rows[SV_KINDS] = {"", "baseline", "#16 #18 #19", "#14 #15", "#10 #13 #17", "#13", "#11 #12", "#24"};
+static int g_sw_i, g_sw_wait_check, g_sw_scale0;
+static int g_sw_res[SW_N];   // differing replays of each check, -1 no usable result
+static u64 g_sw_first_ns, g_sw_next_ns, g_sw_done_ns;
+static volatile unsigned g_rot_label_ver;
+static unsigned g_sw_saved;   // suspect kinds whose pictures were saved
 static int g_prev_cat;
 static int g_rot_state;   // 0 not started, 1 running, 2 done
 static int g_chk_req;     // the rotation asks for a check at the next top-screen picture
@@ -570,7 +598,7 @@ static unsigned g_upload_waits;   // per report
 static unsigned g_shared_tests;   // 0.5.1m: draws a Shared test acted on, per report
 static unsigned g_clear_waits;    // 0.5.1n: waits before a clear, per report
 static void wait_before_overwrite(void) {
-    if (!g_upload_wait || g_clean) return;   // g_clean: nothing recorded since the last full barrier
+    if (!g_upload_wait || (g_clean && !SV(SV_WAITS))) return;   // g_clean: nothing recorded since the last full barrier (0.5.1y: SV_WAITS issues it anyway)
     dkCmdBufBarrier(g_cmd, DkBarrier_Full, 0);
     g_upload_waits++;
     g_cap_pre |= CAP_PRE_BARRIER;
@@ -584,7 +612,7 @@ unsigned dkr_shared_test_stat(void) { unsigned v = g_shared_tests; g_shared_test
 unsigned dkr_clear_wait_stat(void) { unsigned v = g_clear_waits; g_clear_waits = 0; return v; }
 static void gpu_barrier(void) {
     g_barriers_asked++;
-    if (g_sync_mode >= 1 && g_clean) return;
+    if (g_sync_mode >= 1 && g_clean && !SV(SV_WAITS)) return;   // 0.5.1y: SV_WAITS issues it anyway
     g_barriers_done++;
     u32 inv = DkInvalidateFlags_Image | DkInvalidateFlags_Shader | (g_sync_mode >= 2 ? 0 : DkInvalidateFlags_L2Cache);
     dkCmdBufBarrier(g_cmd, DkBarrier_Full, inv);
@@ -3163,6 +3191,8 @@ static int dk_draw(int indexed) {
     u32 cva = pica_vaddr(r[0x11D] << 3), dva = r[0x11C] ? pica_vaddr(r[0x11C] << 3) : 0;
     if (!cva || !W || !H) { msr_draw_skip[2]++; return 1; }
     if (g_chk_rec) chk_split(1);   // 0.5.1u: the comparison check: this draw starts its own command list
+    if (SV(SV_REBIND)) { g_state_valid = 0; g_x.valid = 0; }   // 0.5.1y: every draw setting derived and bound again
+    int sv_override = 0;   // 0.5.1y: this draw bound a changed state; the next one binds everything again
     if (g_scale_req != g_scale) {   // the scaler changed: every render target starts over at the new size
         surf_reset_all();
         g_scale = g_scale_req;
@@ -3302,8 +3332,10 @@ static int dk_draw(int indexed) {
     u32 doff = shared || vals_same ? (vals_same ? g_x.doff : 0) : dyn_alloc(4 * sizeof(DkImageDescriptor) + 4 * sizeof(DkSamplerDescriptor), 64);
     DkImageDescriptor* idesc = shared ? idesc_tmp : (DkImageDescriptor*)(g_dyn_cpu + doff);
     DkSamplerDescriptor* sdesc = shared ? sdesc_tmp : (DkSamplerDescriptor*)(g_dyn_cpu + doff + 4 * sizeof(DkImageDescriptor));
+    int sv_lut = SV(SV_LUT) && !((r[0x8F] & 1) && !(r[0x1C6] & 1));   // 0.5.1y: an unlit draw gets the stand-in
+    if (sv_lut) g_sv_lut_swaps++;
     for (int u = 0; u < 4 && !vals_same; u++) {
-        DkImage* im = u < 3 ? tex[u] : &g_lut_img;
+        DkImage* im = u < 3 ? tex[u] : sv_lut ? &g_lut_stand : &g_lut_img;
         DkSampler smp;
         memset(&smp, 0, sizeof smp);   // test14: its padding is hashed for the kept descriptors
         dkSamplerDefaults(&smp);
@@ -3316,7 +3348,7 @@ static int dk_draw(int indexed) {
             u32 bc = r[k_texregs[u][0]];
             for (int c = 0; c < 4; c++) smp.borderColor[c].value_f = ((bc >> (8 * c)) & 0xFF) / 255.f;
         }
-        if (!im) im = &g_lut_img;   // anything valid; the shader does not read a disabled unit
+        if (!im) im = sv_lut ? &g_lut_stand : &g_lut_img;   // anything valid; the shader does not read a disabled unit
         image_desc(&idesc[u], im);     // test14: built once per image, once per sampler setting
         sampler_desc(&sdesc[u], &smp);
     }
@@ -3350,8 +3382,10 @@ static int dk_draw(int indexed) {
     // new list has none of the kept binds
     if (fast && g_flushes != f_entry) { fast = 0; vals_same = 0; }
     // ---- phase C: commands
+    int dcat;   // 0.5.1y: kept for the suspect test
     {   // 0.5.1v: the draw's kind (CAT_), counted, kept for the check, and the fix's wait before it
         int cat = draw_cat(tex, r[0x80] & 7, (r[0x8F] & 1) && !(r[0x1C6] & 1));
+        dcat = cat;
         g_cat_n[cat == CAT_UI ? 0 : cat == CAT_LAYER ? 1 : 2]++;
         if (g_chk_rec && g_chk_n) g_chk_ent[g_chk_n - 1].cat = (u8)cat;
         if (shared && g_first_ui && cat == CAT_UI && g_prev_cat != CAT_UI) {   // 0.5.1w fix 2
@@ -3386,7 +3420,7 @@ static int dk_draw(int indexed) {
         // the wait before the next draw (g_tex_written) comes after the clear. run015's GPU test
         // tests: a full wait before every draw or binding the set again (which waits) stopped the
         // Shared flicker, invalidating the caches did not.
-        if (!g_clean) {
+        if (!g_clean || SV(SV_WAITS)) {   // 0.5.1y: SV_WAITS issues it anyway
             dkCmdBufBarrier(g_cmd, DkBarrier_Full, 0);
             g_cap_pre |= CAP_PRE_BARRIER;
             g_clear_waits++;
@@ -3575,7 +3609,8 @@ static int dk_draw(int indexed) {
     XKey xk;
     u64 skey = 0;
     int gt = g_gpu_test;   // read once: the menu may change it on the other thread
-    if (g_xlate_mode) {
+    int xm = SV(SV_REBIND) ? 0 : g_xlate_mode;   // 0.5.1y: SV_REBIND builds every translation, like Draw state Full
+    if (xm) {
         extern u64 pica_structure_hash(void);
         extern u64 pica_vs_key(void);
         memset(&xk, 0, sizeof xk);
@@ -3584,12 +3619,12 @@ static int dk_draw(int indexed) {
         xk.dsf = ds ? ds->fmt + 1 : 0; xk.fv = g_force_version; xk.gt = (u32)gt;
         skey = hash_bytes(&xk, sizeof xk) | 1;
         xe = xc_find(&xk, skey);
-        if (xe && g_xlate_mode == 1) g_xc_hits++;
+        if (xe && xm == 1) g_xc_hits++;
     }
-    XEnt* e = xe && g_xlate_mode == 1 ? xe : &built;
+    XEnt* e = xe && xm == 1 ? xe : &built;
     if (e == &built) {
         if (!xc_build(e, r, cs, ds, W, H, gt)) { msr_draw_skip[6]++; return 1; }   // its fragment shader is still compiling: this draw sits out
-        if (g_xlate_mode) {
+        if (xm) {
             if (xe && g_xlate_mode == 2 && (xe->sh[0] != e->sh[0] || xe->sh[1] != e->sh[1] || xe->ez != e->ez || xe->state_hash != e->state_hash)) {
                 g_x_bad++;
                 if (g_x_logged < 200) { g_x_logged++; msr_receipt("draw state check: a kept structure translation differs (%s)", xe->state_hash != e->state_hash ? "render state" : "shaders"); }
@@ -3611,11 +3646,36 @@ static int dk_draw(int indexed) {
     { static u32 last; u32 kc = e->kc; if (cache && last == kc) g_state_binds_skipped++; else { dkCmdBufSetBlendConst(g_cmd, (kc & 0xFF) / 255.f, ((kc >> 8) & 0xFF) / 255.f, ((kc >> 16) & 0xFF) / 255.f, (kc >> 24) / 255.f); last = kc; } }
     { static DkColorWriteState last; if (cache && !memcmp(&last, &e->cw, sizeof e->cw)) g_state_binds_skipped++; else { dkCmdBufBindColorWriteState(g_cmd, &e->cw); last = e->cw; } }
     { static DkDepthStencilState last; if (cache && !memcmp(&last, &e->dss, sizeof e->dss)) g_state_binds_skipped++; else { dkCmdBufBindDepthStencilState(g_cmd, &e->dss); last = e->dss; } }
+    g_last_dss = e->dss;   // 0.5.1y
+    g_dss_have = 1;
     if (e->dss.stencilTestEnable) { u32 st = r[0x105]; dkCmdBufSetStencil(g_cmd, DkFace_FrontAndBack, r[0x115] ? (u8)(st >> 8) : 0, (u8)(st >> 16), (u8)(st >> 24)); }
     { static DkViewport last; if (cache && !memcmp(&last, &e->vp, sizeof e->vp)) g_state_binds_skipped++; else { dkCmdBufSetViewports(g_cmd, 0, &e->vp, 1); last = e->vp; } }
     { static DkScissor last; if (cache && !memcmp(&last, &e->sc, sizeof e->sc)) g_state_binds_skipped++; else { dkCmdBufSetScissors(g_cmd, 0, &e->sc, 1); last = e->sc; } }
     { static DkShader const* last[2]; if (cache && last[0] == sh[0] && last[1] == sh[1]) g_state_binds_skipped++; else { dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, sh, 2); last[0] = sh[0]; last[1] = sh[1]; } }
     state_hash = e->state_hash;
+    }
+    if (g_chk_rec && dcat == CAT_UI) {   // 0.5.1y: what the UI and text draws of a recorded picture use, and the suspect test's changes
+        g_sv_ui_n++;
+        if (g_dss_have) {
+            if (g_last_dss.depthTestEnable && g_last_dss.depthCompareOp != DkCompareOp_Always) g_sv_ui_depth++;
+            if (g_last_dss.depthWriteEnable) g_sv_ui_dwrite++;
+            if (g_last_dss.stencilTestEnable) g_sv_ui_stencil++;
+        }
+        if (g_sv == SV_NODEPTH && g_dss_have) {
+            DkDepthStencilState o = g_last_dss;
+            o.depthTestEnable = false;
+            o.depthWriteEnable = false;
+            o.stencilTestEnable = false;
+            dkCmdBufBindDepthStencilState(g_cmd, &o);
+            g_sv_ui_nodepth++;
+            sv_override = 1;
+        }
+        if (g_sv == SV_FLAT && g_flat_fsh) {
+            DkShader const* fl[2] = {sh[0], g_flat_fsh};
+            dkCmdBufBindShaders(g_cmd, DkStageFlag_GraphicsMask, fl, 2);
+            g_sv_ui_flat++;
+            sv_override = 1;
+        }
     }
     if (eligible && g_xlate_mode == 2) {   // Check: the full derivation must equal the kept translation
         g_x_checked++;
@@ -3702,6 +3762,7 @@ static int dk_draw(int indexed) {
     } else { dkCmdBufDraw(g_cmd, prim, n, 1, 0, 0); GPU_WORK(); g_render_pending = 1; }
     cap_end(co);
     g_state_valid = 1;   // what this list has bound is now known (state uploads: on change)
+    if (sv_override) { g_state_valid = 0; g_x.valid = 0; }   // 0.5.1y: the real state is bound again by the next draw
     if (r[0x113] && ((r[0x107] >> 8) & 0xF)) cs->gpu_dirty = 1;
     surf_written(cs);
     PH(6);
@@ -4897,6 +4958,7 @@ void dkr_init(DkDevice dev, DkQueue q, Mutex* qlock) {
     lm.dimensions[1] = 24;
     dkImageLayoutInitialize(&lay, &lm);
     IMG_INIT(&g_lut_img, &lay, g_img, img_alloc(&lay));
+    IMG_INIT(&g_lut_stand, &lay, g_img, img_alloc(&lay));   // 0.5.1y: never written
     g_img_floor = g_img_pos;   // render targets go after the lighting tables
 
     pica_draw_hook = dk_draw_timed;
@@ -5250,7 +5312,7 @@ void dkr_scaler_selftest(void) {
 #define CHK_REGS 7
 #define CHK_BLK (64u << 10)           // compared in blocks of this size
 #define CHK_STAGE (16u << 20)         // replay results come to the CPU through this, a piece at a time
-#define CHK_CHECKS 20                 // checks per session at most
+#define CHK_CHECKS 24                 // checks per session at most (0.5.1y: the suspect test takes 15)
 #define CHK_FIRST_NS 20000000000ull   // the first check this long after Shared is first seen
 #define CHK_EVERY_NS 15000000000ull
 static const char* const k_cw_name[CW_KINDS] = {"no wait", "full wait with image, shader and descriptor caches cleared", "full wait, nothing cleared",
@@ -5718,7 +5780,8 @@ static void chk_run(void) {
                 first = (u32)run + 1;
                 chk_diff_names(names, sizeof names);
                 for (u32 b = 0; b < g_chk_nblk; b++) if (g_chk_cur[b] != g_chk_ref[b]) g_chk_watch[b] = 1;
-                if (g_chk_saved < CHK_SAVE_CHECKS) {   // 0.5.1x: what the wrong picture looks like
+                if (g_rot_state == 1 ? !(g_sw_saved & (1u << g_sv)) : g_chk_saved < CHK_SAVE_CHECKS) {   // 0.5.1x: what the wrong picture looks like (0.5.1y: once per suspect test)
+                    if (g_rot_state == 1) g_sw_saved |= 1u << g_sv;
                     chk_save_list();
                     chk_save_now("wrong");
                     save_right = 1;
@@ -5728,6 +5791,9 @@ static void chk_run(void) {
         char fixtxt[160];
         chk_fix_text(fixtxt, sizeof fixtxt);
         msr_receipt("check: the picture has %d UI and text draws, %d layer passes, %d other draws; fix on: %s", cats[0], cats[1], cats[2], fixtxt);
+        if (g_rot_state == 1)   // 0.5.1y
+            msr_receipt("check: suspect test %d of %d: %s; the UI and text draws recorded: %u, depth test on (not Always) in %u, depth writes in %u, stencil in %u; changed: %u flat, %u without depth and stencil, %u unlit draws with the stand-in light tables",
+                        g_sw_i + 1, SW_N, k_sv_long[g_sv], g_sv_ui_n, g_sv_ui_depth, g_sv_ui_dwrite, g_sv_ui_stencil, g_sv_ui_flat, g_sv_ui_nodepth, g_sv_lut_swaps);
         if (g_rot_state == 1) rot_check_result(hits);   // 0.5.1w: the rotation's turn gets the result, no grid
         if (!diff) {
             msr_receipt("check: the picture as recorded matched the reference in %d replays (%u MB written by the picture)", CHK_RUNS, written * (CHK_BLK >> 10) >> 10);
@@ -5825,6 +5891,7 @@ static void chk_latch(void) {
     if (!g_desc_shared || !g_desc_mem || g_probe_on || g_ab_on || g_cap_req || g_cap_pass || g_cap_trace || g_gpu_test || g_shared_test) return;
     if (!req) return;   // 0.5.1w: checks run only when the rotation asks, twice in each Shared turn
     g_gap_skip = 2;
+    g_sv_ui_n = g_sv_ui_depth = g_sv_ui_dwrite = g_sv_ui_stencil = g_sv_ui_flat = g_sv_ui_nodepth = g_sv_lut_swaps = 0;   // 0.5.1y
     chk_start();
     return;
     u64 now = armTicksToNs(armGetSystemTick());
@@ -5857,105 +5924,104 @@ static int draw_cat(DkImage* const tex[3], u32 on, int lit) {
     return CAT_OTHER;
 }
 
-// ---- 0.5.1w/0.5.1x: the rotation -----------------------------------------------------------------
-// From 20 s after the first picture, 20 s turns in a row: Per draw, then Shared with Dekopon rules
-// (0.5.1x, see g_dk_rules; 0.5.1w's fixes 2 and 3 both flickered in run028 and are no longer tried).
-// 4 rounds. In each Shared turn the comparison check replays one picture twice against the full-wait
-// reference. The first 2 s of a turn are not counted. The setup running is shown on the screen
-// (dkr_rot_label). Then the one kept for the rest of the session: Dekopon rules if it matched in
-// every check it got and came late no more often than Per draw; otherwise Per draw.
-#define ROT_TURN_NS 20000000000ull
-#define ROT_SETTLE_NS 2000000000ull
-#define ROT_ROUNDS 4
-#define ROT_MODES 2
-static const char* const k_rot_name[ROT_MODES] = {"Per draw", "Shared with Dekopon rules"};
-static const char* const k_rot_short[ROT_MODES] = {"Per draw", "Dekopon rules"};
-static int g_rot_mode, g_rot_turns, g_rot_checked;
-static u64 g_rot_first_ns, g_rot_t0, g_rot_done_ns;
-static unsigned g_rot_pics, g_rot_late, g_rot_late2;                              // this turn
-static unsigned g_rot_tp[ROT_MODES], g_rot_tl[ROT_MODES], g_rot_tl2[ROT_MODES];   // all turns of each
-static int g_rot_held[ROT_MODES], g_rot_failed[ROT_MODES];
-static volatile unsigned g_rot_label_ver;   // moves whenever the label on the screen changes
-static void rot_apply(int m) {
-    g_rot_mode = m;
-    g_desc_shared = m != 0;
-    g_dk_rules = m == 1;
-    g_first_ui = 0;
-    g_fresh_ubo = 0;
-    g_x.valid = 0;
-    g_desc_bound = 0;
-    g_prev_cat = 0;
-    g_rot_t0 = armTicksToNs(armGetSystemTick());
-    g_rot_pics = g_rot_late = g_rot_late2 = 0;
-    g_rot_checked = 0;
-    g_rot_label_ver++;
-}
+// ---- 0.5.1y: the suspect test (replaces 0.5.1w/x's rotation) -----------------------------------------
+// From 20 s after the first picture, a check about every 12 s, each recording its picture with one
+// suspect changed (g_sv): two rounds of control, draw settings, depth and stencil, flat UI, light
+// tables and all waits at the scaler's size, then three controls at native size, then the scaler back.
+// Shared throughout (the menu row is ignored until it ends), with 0.5.1x's rules and fixes off. At the
+// end, a verdict per suspect row of docs/handoff.md. g_rot_state is kept as the name: 1 running, 2 done.
 static void rot_check_result(int hits) {
-    if (g_rot_mode == 0) return;
-    if (hits) g_rot_failed[g_rot_mode]++;
-    else g_rot_held[g_rot_mode]++;
+    if (g_rot_state == 1 && g_sw_wait_check && g_sw_i < SW_N) g_sw_res[g_sw_i] = hits;
 }
-// 0.5.1x: the label main_nx.c shows on the screen while the rotation runs, and for 10 s after it
-// ends: the turn and the setup in use. Returns 0 when there is none, else a number that changes
-// with the text.
+// The label main_nx.c shows on the screen (0: none), a number that changes with the text.
 unsigned dkr_rot_label(char* out, size_t n) {
     if (g_rot_state == 1) {
-        snprintf(out, n, "Turn %d of %d: %s", g_rot_turns + 1, ROT_MODES * ROT_ROUNDS, k_rot_short[g_rot_mode]);
+        int i = g_sw_i < SW_N ? g_sw_i : SW_N - 1;
+        snprintf(out, n, "Test %d/%d: %s", i + 1, SW_N, k_sv_short[k_sw_plan[i]]);
         return g_rot_label_ver * 2 + 1;
     }
-    if (g_rot_state == 2 && armTicksToNs(armGetSystemTick()) - g_rot_done_ns < 10000000000ull) {
-        snprintf(out, n, "Kept: %s", k_rot_short[g_rot_mode]);
+    if (g_rot_state == 2 && armTicksToNs(armGetSystemTick()) - g_sw_done_ns < 10000000000ull) {
+        snprintf(out, n, "Suspect test finished");
         return g_rot_label_ver * 2 + 2;
     }
     return 0;
 }
+static void sw_verdicts(void) {
+    int dif[SV_KINDS] = {0}, rep[SV_KINDS] = {0}, chk[SV_KINDS] = {0}, chk_diff[SV_KINDS] = {0}, bad[SV_KINDS] = {0};
+    for (int i = 0; i < SW_N; i++) {
+        int v = k_sw_plan[i];
+        if (g_sw_res[i] < 0) { bad[v]++; continue; }
+        chk[v]++;
+        rep[v] += CHK_RUNS;
+        dif[v] += g_sw_res[i];
+        if (g_sw_res[i]) chk_diff[v]++;
+    }
+    msr_receipt("suspects: control at the scaler's size: %d usable checks, %d differed (%d of %d replays); %d could not be used",
+                chk[SV_CTRL], chk_diff[SV_CTRL], dif[SV_CTRL], rep[SV_CTRL], bad[SV_CTRL]);
+    int base = chk_diff[SV_CTRL] > 0;
+    if (!base) msr_receipt("suspects: no control picture showed the problem, so the results below can't name a cause (a change that matched may have matched by chance)");
+    for (int v = SV_REBIND; v < SV_KINDS; v++) {
+        if (v == SV_NATIVE) continue;
+        const char* verdict = !chk[v] ? "NO RESULT (no usable check)" : dif[v] ? "RULED OUT (still differed)" : base ? "CAUSE: every replay came out right with this change" : "matched, but so did every control";
+        msr_receipt("suspects: %s, rows %s: %s; %d usable checks, %d of %d replays differed, %d could not be used",
+                    k_sv_long[v], k_sv_rows[v], verdict, chk[v], dif[v], rep[v], bad[v]);
+    }
+    {
+        const char* verdict = !chk[SV_NATIVE] ? "NO RESULT (no usable check)" : dif[SV_NATIVE] ? "RULED OUT (native size still differed)" :
+                              base ? "INVOLVED: native size came out right while the scaler's size differed" : "matched, but so did every control";
+        msr_receipt("suspects: resolution scaler, row #24: %s; %d usable checks, %d of %d replays differed, %d could not be used",
+                    verdict, chk[SV_NATIVE], dif[SV_NATIVE], rep[SV_NATIVE], bad[SV_NATIVE]);
+    }
+    msr_receipt("suspects: row #25 (deko3d's waits) can't be tested directly: if every row above is ruled out, it (or two causes at once) is what's left");
+}
 static void rot_picture(u64 gap) {
+    (void)gap;
     u64 now = armTicksToNs(armGetSystemTick());
     if (g_rot_state == 2) return;
     if (g_gpu_test || g_shared_test || g_probe_on || g_ab_on || g_cap_req || g_cap_pass || g_cap_trace || !g_desc_mem) return;
     if (g_rot_state == 0) {
-        if (!g_rot_first_ns) { g_rot_first_ns = now; return; }
-        if (now - g_rot_first_ns < 20000000000ull) return;
+        if (!g_sw_first_ns) { g_sw_first_ns = now; return; }
+        if (now - g_sw_first_ns < 20000000000ull) return;
         g_rot_state = 1;
-        msr_receipt("rotation: started: 20 s turns of %s and %s, %d rounds; the first 2 s of each turn are not counted; the setup in use is shown on the screen",
-                    k_rot_name[0], k_rot_name[1], ROT_ROUNDS);
-        rot_apply(0);
+        g_desc_shared = 1;
+        g_dk_rules = g_first_ui = g_fresh_ubo = 0;
+        g_x.valid = 0;
+        g_desc_bound = 0;
+        for (int i = 0; i < SW_N; i++) g_sw_res[i] = -1;
+        g_sw_i = 0;
+        g_sw_next_ns = now;
+        g_sw_scale0 = g_scale_req;
+        g_rot_label_ver++;
+        msr_receipt("suspects: started: %d checks, each recording its picture with one change (control, draw settings, depth and stencil, flat UI, light tables, all waits; twice; then 3 controls at native size); Shared until the end; the test in use is shown on the screen", SW_N);
         return;
     }
-    u64 el = now - g_rot_t0;
-    if (el >= ROT_SETTLE_NS) {
-        g_rot_pics++;
-        if (gap > 20000000ull) g_rot_late++;
-        if (gap > 36000000ull) g_rot_late2++;
+    if (g_chk_rec || g_chk_req) return;   // a check in progress
+    if (g_sw_wait_check) {   // the check asked for has run (or could not)
+        g_sw_wait_check = 0;
+        g_sw_i++;
+        g_sv = 0;
+        g_rot_label_ver++;
+        g_sw_next_ns = now + SW_GAP_NS;
+        if (g_sw_i < SW_N && k_sw_plan[g_sw_i] == SV_NATIVE && g_scale_req != 2) {   // to native size, settled before its checks
+            g_scale_req = 2;
+            g_sw_next_ns = now + SW_SCALE_SETTLE_NS;
+            msr_receipt("suspects: the 3D screen goes to native size for the next checks");
+        }
+        if (g_sw_i >= SW_N) {
+            g_scale_req = g_sw_scale0;
+            sw_verdicts();
+            g_rot_state = 2;
+            g_sw_done_ns = now;
+            g_desc_shared = g_desc_menu;   // the menu row's choice again
+            g_x.valid = 0;
+            g_desc_bound = 0;
+            g_rot_label_ver++;
+            msr_receipt("suspects: done; the 3D screen size and Texture bindings are back to the menu's choices");
+        }
+        return;
     }
-    // two checks in each Shared turn (a picture can match by chance when it does not show the problem;
-    // run025's checks 1 and 4 matched with no fix at all)
-    if (g_rot_mode && g_rot_checked == 0 && el >= 6000000000ull) { g_rot_checked = 1; g_chk_req = 1; }
-    if (g_rot_mode && g_rot_checked == 1 && el >= 13000000000ull) { g_rot_checked = 2; g_chk_req = 1; }
-    if (el < ROT_TURN_NS || g_chk_rec || g_chk_req) return;   // a check in progress finishes in its turn
-    int m = g_rot_mode;
-    g_rot_tp[m] += g_rot_pics; g_rot_tl[m] += g_rot_late; g_rot_tl2[m] += g_rot_late2;
-    msr_receipt("rotation: turn %d, %s: %u pictures counted, %u a frame or more late, %u two or more late; checks so far: %d matched, %d differed",
-                g_rot_turns + 1, k_rot_name[m], g_rot_pics, g_rot_late, g_rot_late2, g_rot_held[m], g_rot_failed[m]);
-    g_rot_turns++;
-    if (g_rot_turns < ROT_MODES * ROT_ROUNDS) { rot_apply((m + 1) % ROT_MODES); g_gap_skip = 1; return; }
-    // the choice
-    double rate[ROT_MODES];
-    for (int k = 0; k < ROT_MODES; k++) {
-        rate[k] = g_rot_tp[k] ? (double)g_rot_tl[k] / g_rot_tp[k] : 1.0;
-        msr_receipt("rotation: %s in all: %u pictures, %.1f%% a frame or more late, %.1f%% two or more; checks: %d matched, %d differed",
-                    k_rot_name[k], g_rot_tp[k], 100.0 * rate[k], g_rot_tp[k] ? 100.0 * g_rot_tl2[k] / g_rot_tp[k] : 0.0, g_rot_held[k], g_rot_failed[k]);
-    }
-    int pick = 0;
-    for (int k = 1; k < ROT_MODES; k++) {
-        int ok = !g_rot_failed[k] && g_rot_held[k] > 0 && rate[k] <= rate[0];
-        if (!ok) continue;
-        if (pick == 0 || rate[k] < rate[pick]) pick = k;
-    }
-    rot_apply(pick);
-    g_rot_state = 2;
-    g_rot_done_ns = now;
-    g_gap_skip = 1;
-    msr_receipt("rotation: done; kept for the rest of the session: %s%s", k_rot_name[pick],
-                pick ? "" : g_chk_off ? " (the check could not run this session, so nothing was confirmed)" : " (Dekopon rules did not match in every check with no more late pictures than Per draw)");
+    if (now < g_sw_next_ns) return;
+    g_sv = k_sw_plan[g_sw_i];
+    g_sw_wait_check = 1;
+    g_chk_req = 1;
 }

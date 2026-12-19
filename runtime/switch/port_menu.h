@@ -55,7 +55,7 @@ void port_menu_layout(Rect* top, Rect* bottom);
 const u32* port_menu_fps(int fps10);
 // 0.5.1x: the test label (the rotation's setup in use), LBL_W x LBL_H RGBA, redrawn when key changes
 // (else 0). Top left of the output.
-#define LBL_W 448
+#define LBL_W 512
 #define LBL_H 24
 const u32* port_menu_label(const char* text, unsigned key);
 void port_menu_clocks_refresh(void);   // every few seconds: the chosen clocks again if the system changed them
