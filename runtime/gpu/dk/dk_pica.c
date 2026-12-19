@@ -92,6 +92,46 @@ static DkGpuAddr g_dyn_gpu;
 static u32 g_dyn_pos, g_img_pos, g_tex_pos = SURF_REGION;
 static unsigned g_draws_since_flush;
 
+// ---- 0.5.1u: the comparison check (recording side; the replays are after the A/B code) -----------
+// "Shared: wait" (a full wait before every Shared draw, no cache clears) ended the flicker, and
+// deko3d's DkBarrier_Full clears no cache (source/maxwell/gpu_base.cpp), so some draw needs a wait
+// before it that it does not get. To find it without changing how the picture runs: one picture is
+// recorded with each draw starting its own command list (CHK_ entries), after a copy of all GPU
+// picture memory is saved. After the picture the GPU replays the same lists from that copy, once
+// with a full wait before every draw (the reference) and with waits left out of a growing stretch,
+// to find the first draw that needs one, then which lighter wait is enough there. Automatic with
+// Texture bindings on Shared (see chk_latch).
+#define CHK_MAX 4096
+#define CHK_ACC 8
+typedef struct {
+    DkCmdList list;
+    int draw;             // the draw (number in the picture) whose commands start this entry; -1 none
+    u8 flush_after;       // the original submitted and flushed after this entry
+    u8 nacc, clear;
+    u8 bars[5];           // barriers recorded in it, by DkBarrier
+    u32 tgt, tw, th, dtgt, verts;
+    u8 scaled, tex_on;
+    u64 key;
+    const DkImage* acc_img[CHK_ACC];
+    u8 acc_kind[CHK_ACC], acc_w[CHK_ACC];
+} ChkEnt;
+static ChkEnt* g_chk_ent;       // CHK_MAX, allocated when the first check starts
+static int g_chk_rec;           // recording a picture
+static int g_chk_bad;           // the recording can't be replayed (reason in g_chk_why)
+static const char* g_chk_why;
+static u32 g_chk_n, g_chk_draws, g_chk_chunks, g_chk_dyn_moves, g_chk_desc_moves;
+static void chk_access(const DkImage* img, int write, int kind) {
+    if (!g_chk_rec || !g_chk_n) return;
+    ChkEnt* e = &g_chk_ent[g_chk_n - 1];
+    for (int k = 0; k < e->nacc; k++) if (e->acc_img[k] == img && e->acc_w[k] == write) return;
+    if (e->nacc < CHK_ACC) { e->acc_img[e->nacc] = img; e->acc_kind[e->nacc] = (u8)kind; e->acc_w[e->nacc] = (u8)write; e->nacc++; }
+}
+static void chk_split(int is_draw);   // a new entry (the next draw's commands start a new list)
+static void chk_submit(int wait);      // from flush_body: the recorded entries go to the queue
+static void chk_latch(void);           // from dk_latch (top screen): starts or ends a recording
+// 0.5.1u: barriers per picture, by kind, for the receipt
+static unsigned g_bar_n[5], g_light_frag, g_light_full, g_rep_pics, g_rep_desc_img;
+
 // ---- memory -------------------------------------------------------------------------------------
 
 static void flush(int wait);
@@ -437,7 +477,11 @@ static int g_desc_inval;      // a new sampler slot was written: invalidate befo
 // made the GPU wait and drop its texture caches on every draw, which hid the missing wait; with the
 // shared pool a draw could sample a texture before its upload finished (the file select banner
 // lost letters from frame to frame). The next draw now waits for that write first.
-static int g_tex_written;
+static int g_tex_written;   // 0.5.1u: bit 1 a draw (3D engine) wrote it, bit 2 the copy engine did
+// 0.5.1u: light waits (as SwitchWakerHD's lazy barriers and plume): an image the 3D engine drew is
+// ready after DkBarrier_Fragments (the pipeline drained, texture cache cleared, with its wait); a
+// copy-engine write still gets the full wait, since only that one waits for the copy engine.
+static void tex_wait(void);
 static unsigned g_tex_waits;   // per report
 // 0.5.1: kept draw states (Draw state Translated) that found something changed since the draw they
 // copy, per report: a texture (looked up again), the color values pushed to the pixel shader, and
@@ -487,6 +531,10 @@ static void wait_before_overwrite(void) {
     dkCmdBufBarrier(g_cmd, DkBarrier_Full, 0);
     g_upload_waits++;
     g_cap_pre |= CAP_PRE_BARRIER;
+}
+static void tex_wait(void) {   // 0.5.1u: see g_tex_written
+    if (g_tex_written & 2) { dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image); g_light_full++; }
+    else { dkCmdBufBarrier(g_cmd, DkBarrier_Fragments, DkInvalidateFlags_Image); g_light_frag++; }
 }
 unsigned dkr_upload_wait_stat(void) { unsigned v = g_upload_waits; g_upload_waits = 0; return v; }
 unsigned dkr_shared_test_stat(void) { unsigned v = g_shared_tests; g_shared_tests = 0; return v; }
@@ -933,7 +981,7 @@ static void surf_upload(Surf* s) {
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &v, &r, 0);
     cap_end(co);
     GPU_WORK();
-    g_tex_written = 1;
+    g_tex_written |= 2;   // 0.5.1u: written by the copy engine: the wait before the next draw stays full
     s->cpu_dirty = 0;
     surf_written(s);
     MSR_PERF_END(PERF_SURF_UPLOAD);
@@ -1477,6 +1525,10 @@ static void hz_new_stretch(void) {
 static void hz_barrier(DkCmdBuf c, DkBarrier m, uint32_t inv) {
     if (c == g_cmd && g_probe_on) probe_event(PEV_BARRIER, (u16)m, 0, inv);
     if (c == g_cmd && m != DkBarrier_None) hz_new_stretch();
+    if (c == g_cmd && (unsigned)m < 5) {   // 0.5.1u: counted per picture, and per comparison-check entry
+        g_bar_n[m]++;
+        if (g_chk_rec && g_chk_n && g_chk_ent[g_chk_n - 1].bars[m] < 255) g_chk_ent[g_chk_n - 1].bars[m]++;
+    }
     (dkCmdBufBarrier)(c, m, inv);
 }
 static void hz_bind_set(DkCmdBuf c) { if (c == g_cmd) { g_hz_b++; if (g_probe_on) probe_event(PEV_BIND, 0, 0, 0); } }
@@ -1509,6 +1561,7 @@ static void hz_op(int kind, u32 tgt, u32 dn, u64 key, char* out, size_t n) {
 // One access: write 0 a read, 1 a write. dn and key describe a draw (kind HZ_DRAW).
 static void hz_access(const DkImage* img, int write, int kind, u32 tgt, u32 dn, u64 key) {
     if (!img) return;
+    chk_access(img, write, kind);   // 0.5.1u: what each comparison-check entry reads and writes
     HzImg* me = hz_find(img, 1);
     if (!me) return;
     g_hz_accesses++;
@@ -1578,6 +1631,14 @@ void dkr_hz_report(void) {
                 g_guard_pics_checked, g_guard_hits[0], g_guard_hits[1], g_chunk_guard_hits, g_guard_dropped);
     g_guard_pics_checked = g_guard_hits[0] = g_guard_hits[1] = g_guard_dropped = g_chunk_guard_hits = 0;
     memset(g_hz_cnt, 0, sizeof g_hz_cnt);
+    {   // 0.5.1u: waits and descriptor writes per top-screen picture, texture bindings as they are now
+        double pics = g_rep_pics ? (double)g_rep_pics : 1.0;
+        msr_receipt("  waits (0.5.1u), texture bindings %s, per picture: %.1f full, %.1f fragments, %.1f primitives, %.1f with no wait; light waits before draws: %.1f fragments, %.1f full (after a copy); %.1f image descriptors written",
+                    g_desc_shared ? "Shared" : "Per draw", g_bar_n[DkBarrier_Full] / pics, g_bar_n[DkBarrier_Fragments] / pics, g_bar_n[DkBarrier_Primitives] / pics,
+                    g_bar_n[DkBarrier_None] / pics, g_light_frag / pics, g_light_full / pics, g_rep_desc_img / pics);
+        memset(g_bar_n, 0, sizeof g_bar_n);
+        g_light_frag = g_light_full = g_rep_pics = g_rep_desc_img = 0;
+    }
     if (g_hz_sig_n) {
         char line[512];
         int p = snprintf(line, sizeof line, "  hazard kinds this period (kind: times):");
@@ -2240,7 +2301,7 @@ static DkImage* tex_get(u32 paddr, u32 fmt, u32 w, u32 h) {
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &iv, &r, 0);
     cap_end(co);
     GPU_WORK();
-    g_tex_written = 1;
+    g_tex_written |= 2;   // 0.5.1u: written by the copy engine: the wait before the next draw stays full
     g_tex_changes++;
     hit->hd = hd_lookup(v, fmt, w, h, 0);
     return TEX_OUT(hit);
@@ -2261,7 +2322,7 @@ static void lut_update(void) {
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &iv, &r, 0);
     cap_end(co);
     GPU_WORK();
-    g_tex_written = 1;
+    g_tex_written |= 2;   // 0.5.1u: written by the copy engine: the wait before the next draw stays full
 }
 
 // ---- submission ----------------------------------------------------------------------------------
@@ -2296,6 +2357,8 @@ static void cmd_add_chunk(void) {
     }
     dkCmdBufAddMemory(g_cmd, g_cmdmem, c * CMD_CHUNK, CMD_CHUNK);
     if (g_list_n < CMD_CHUNKS) g_list_chunks[g_list_n++] = c;
+    // 0.5.1u: the comparison check replays the picture's command memory after it: none of it may come round again
+    if (g_chk_rec && ++g_chk_chunks >= CMD_CHUNKS - 2 && !g_chk_bad) { g_chk_bad = 1; g_chk_why = "its commands filled the command memory ring"; }
 }
 static void cmd_out_of_memory(void* user, DkCmdBuf cmd, size_t need) { (void)user; (void)cmd; (void)need; cmd_add_chunk(); }
 
@@ -2311,7 +2374,8 @@ static void flush_body(int wait) {
         u64 lw = armTicksToNs(armGetSystemTick()) - lk0;
         if (lw > g_qlock_wait_max_ns) g_qlock_wait_max_ns = lw;
     }
-    dkQueueSubmitCommands(g_q, dkCmdBufFinishList(g_cmd));
+    if (g_chk_rec) chk_submit(wait);   // 0.5.1u: the comparison check's entries, in order
+    else dkQueueSubmitCommands(g_q, dkCmdBufFinishList(g_cmd));
     pic_publish();   // under the queue lock: the main thread's present goes after this submit
     dkQueueSignalFence(g_q, &g_last_fence, false);
     guard_picture_end(&g_last_fence);   // 0.5.1q: the overwrite guard (see guard_write)
@@ -2322,9 +2386,11 @@ static void flush_body(int wait) {
         g_chunk_fence[g_list_chunks[k]] = g_last_fence;
         g_chunk_pending[g_list_chunks[k]] = !wait;
     }
-    g_list_n = 0;
-    dkCmdBufClear(g_cmd);
-    cmd_add_chunk();
+    if (!g_chk_rec) {   // 0.5.1u: while the check records, the lists stay (cleared after its replays)
+        g_list_n = 0;
+        dkCmdBufClear(g_cmd);
+        cmd_add_chunk();
+    }
     if (wait) for (u32 k = 0; k < DYN_SEGS; k++) g_seg_pending[k] = 0;   // the GPU is idle
     g_draws_since_flush = 0;
     g_flushes++;
@@ -2340,6 +2406,7 @@ static void dyn_next_segment(void) {
     g_seg_fence[g_dyn_seg] = g_last_fence;
     g_seg_pending[g_dyn_seg] = 1;
     g_dyn_seg = (g_dyn_seg + 1) % DYN_SEGS;
+    if (g_chk_rec && ++g_chk_dyn_moves >= DYN_SEGS - 1 && !g_chk_bad) { g_chk_bad = 1; g_chk_why = "it went round the dynamic ring"; }   // 0.5.1u
     if (!g_dyn_seg) g_dyn_cycle++;   // 0.5.1q: the guard's count of ring wraps
     if (g_seg_pending[g_dyn_seg]) { dkFenceWait(&g_seg_fence[g_dyn_seg], -1); g_seg_pending[g_dyn_seg] = 0; }
     g_dyn_pos = g_dyn_seg * DYN_SEG;
@@ -2757,6 +2824,7 @@ static void desc_reserve(u32 n) {
     g_desc_seg_fence[g_desc_seg] = g_last_fence;
     g_desc_seg_pending[g_desc_seg] = 1;
     g_desc_seg = (g_desc_seg + 1) % DESC_SEGS;
+    if (g_chk_rec && ++g_chk_desc_moves >= DESC_SEGS - 1 && !g_chk_bad) { g_chk_bad = 1; g_chk_why = "it went round the descriptor slots"; }   // 0.5.1u
     if (!g_desc_seg) g_desc_cycle++;   // 0.5.1q: the guard's count of slot wraps
     if (g_desc_seg_pending[g_desc_seg]) {
         u64 t0 = armGetSystemTick();
@@ -2774,6 +2842,7 @@ static u64 g_gp_s1_now(void) { return g_desc_cycle * DESC_IMG_N + g_desc_img_pos
 static u32 desc_img_put(const DkImageDescriptor* d) {
     guard_write(1, g_gp_s1_now(), g_gp_s1_now() + 1, DESC_IMG_N, sizeof *d, 1, __builtin_return_address(0));   // 0.5.1q
     memcpy(g_desc_cpu + g_desc_img_pos * sizeof(DkImageDescriptor), d, sizeof *d);
+    g_rep_desc_img++;   // 0.5.1u: per picture in the receipt
     return g_desc_img_pos++;
 }
 // The sampler's slot, kept by content; -1 when the table is full (the draw then binds a set of its own).
@@ -3007,6 +3076,7 @@ static int dk_draw(int indexed) {
     u32 W = r[0x11E] & 0x7FF, H = ((r[0x11E] >> 12) & 0x3FF) + 1;
     u32 cva = pica_vaddr(r[0x11D] << 3), dva = r[0x11C] ? pica_vaddr(r[0x11C] << 3) : 0;
     if (!cva || !W || !H) { msr_draw_skip[2]++; return 1; }
+    if (g_chk_rec) chk_split(1);   // 0.5.1u: the comparison check: this draw starts its own command list
     if (g_scale_req != g_scale) {   // the scaler changed: every render target starts over at the new size
         surf_reset_all();
         g_scale = g_scale_req;
@@ -3201,7 +3271,7 @@ static int dk_draw(int indexed) {
         dkCmdBufBindRenderTarget(g_cmd, &cv, ds ? &dv : NULL);
         g_cap_pre |= CAP_PRE_TARGET;
         g_state_valid = 0;   // a new render target: viewport, scissor and the rest bound again
-        g_tex_written = 1;   // the target drawn so far may be sampled from now on
+        g_tex_written |= 1;   // the target drawn so far may be sampled from now on (0.5.1u: a 3D-engine write, a light wait)
         g_bound_color = cs;
         g_bound_depth = ds;
     }
@@ -3223,6 +3293,7 @@ static int dk_draw(int indexed) {
             cc->h = (u16)cs->sh;
             cc->scaled = (u8)cs->scaled;
         }
+        if (g_chk_rec && g_chk_n) g_chk_ent[g_chk_n - 1].clear = 1;   // 0.5.1u
         if (cs->clear_pending) hz_access(&cs->img, 1, HZ_CLEAR, cs->addr, 0, 0);   // 0.5.1o
         if (ds && ds->clear_pending) hz_access(&ds->img, 1, HZ_CLEAR, cs->addr, 0, 0);
         DkScissor full = {0, 0, cs->sw, cs->sh};
@@ -3310,14 +3381,14 @@ static int dk_draw(int indexed) {
     // 0.5.1: a kept draw state binds nothing, so the wait that binding the textures again brought
     // (see g_tex_written) is made here when an image was written since
     if (vals_same && g_tex_written) {
-        dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        tex_wait();
         g_cap_pre |= CAP_PRE_BARRIER;
         g_tex_written = 0;
         g_kept_waits++;
     }
     if (!vals_same || g_reuse_test == 2) {   // descriptors and textures bound (new values, or a full derivation; 0.5.1b: Reuse test 2 always)
     if (shared && g_tex_written) {   // see g_tex_written
-        dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+        tex_wait();
         g_cap_pre |= CAP_PRE_BARRIER;
         g_tex_written = 0;
         g_tex_waits++;
@@ -3472,6 +3543,11 @@ static int dk_draw(int indexed) {
     int probe_skip = 0;   // 0.5.1p: the draw probe (a planted skip is part of its self-test)
     if (g_probe_on) probe_skip = probe_draw(tex, r[0x80] & 7, cs->addr, cva, &cs->img, pica_fs_key(), n, shared ? islot : 0, shared ? sslot : 0, shared ? idesc : 0,
                                             voff, vbytes, indexed ? ioff : 0, indexed ? n * 2 : 0);
+    if (g_chk_rec && g_chk_n) {   // 0.5.1u: what the comparison check's log says about this draw
+        ChkEnt* ce = &g_chk_ent[g_chk_n - 1];
+        ce->tgt = cs->addr; ce->tw = cs->w; ce->th = cs->h; ce->scaled = (u8)cs->scaled;
+        ce->dtgt = ds ? ds->addr : 0; ce->key = pica_fs_key(); ce->verts = n; ce->tex_on = (u8)(r[0x80] & 7);
+    }
     if (g_gpu_test != 1) {   // 0.5.1o: the hazard checker, reads first (a draw reading its own target shows as one)
         u32 dn = ++g_hz_draw_n;
         u64 fk = pica_fs_key();
@@ -3882,6 +3958,7 @@ static void dk_latch(int screen) {
         if (msr_fb[0].right != msr_fb[0].left) eye_add(g_eye_right, msr_fb[0].right);
     }
     flush(0);
+    if (screen == 0) { g_rep_pics++; chk_latch(); }   // 0.5.1u: the comparison check starts or ends at a top-screen picture
     g_guard_latches++;   // 0.5.1q: the overwrite guard's picture count
     if (g_shared_test == 12 && g_desc_shared) flush(1);   // 0.5.1q GPU test "Shared: idle each picture"
     u32 i = g_pace_n % (PACE_DEPTH + 1);
@@ -5009,4 +5086,420 @@ void dkr_scaler_selftest(void) {
         g_sc_pat = 0;
         free(pat); free(ref); free(got);
     }
+}
+
+// ---- 0.5.1u: the comparison check (see ChkEnt) ------------------------------------------------------
+// Memory the GPU writes during a picture, saved before the recorded picture and put back before each
+// replay. The HD packs are only read, the dynamic ring and descriptor slots are written by the CPU
+// and kept for the replays (g_chk_bad when they would not be).
+#define CHK_REGS 7
+#define CHK_BLK (64u << 10)           // compared in blocks of this size
+#define CHK_STAGE (16u << 20)         // replay results come to the CPU through this, a piece at a time
+#define CHK_CHECKS 12                 // checks per session at most
+#define CHK_FIRST_NS 20000000000ull   // the first check this long after Shared is first seen
+#define CHK_EVERY_NS 15000000000ull
+enum { CW_NONE, CW_REF, CW_FULL, CW_PRIM, CW_FRAG, CW_PRIM_DESC, CW_NOWAIT_CLEAR, CW_FRAG_DESC, CW_KINDS };
+static const char* const k_cw_name[CW_KINDS] = {"no wait", "full wait with image, shader and descriptor caches cleared", "full wait, nothing cleared",
+    "Primitives wait", "Fragments wait with image cache cleared", "Primitives wait with descriptor caches cleared",
+    "image and descriptor caches cleared with no wait", "Fragments wait with image and descriptor caches cleared"};
+typedef struct { DkMemBlock mem; u32 size, first_blk; const char* name; } ChkReg;
+static ChkReg g_chk_reg[CHK_REGS];
+static int g_chk_nreg, g_chk_off;   // g_chk_off: could not be set up, not tried again
+static u32 g_chk_nblk, g_chk_sub, g_chk_total;
+static DkMemBlock g_chk_snap, g_chk_stage, g_chk_cmdmem;
+static DkCmdBuf g_chk_cmd;
+static DkCmdList g_chk_wait[CW_KINDS];
+static u64 *g_chk_base, *g_chk_ref, *g_chk_cur;
+static u8 *g_chk_watch, *g_chk_plan;
+static u64 g_chk_next_ns;
+static int g_chk_runs, g_chk_found;
+static unsigned g_chk_replays;
+
+static void chk_split(int is_draw) {
+    if (g_chk_n >= CHK_MAX - 256) {   // 256 kept for the lists after flushes
+        if (!g_chk_bad) { g_chk_bad = 1; g_chk_why = "it had more steps than the check keeps"; }
+        return;   // the commands go on into the last entry
+    }
+    g_chk_ent[g_chk_n - 1].list = dkCmdBufFinishList(g_cmd);
+    ChkEnt* e = &g_chk_ent[g_chk_n++];
+    memset(e, 0, sizeof *e);
+    e->draw = is_draw ? (int)g_chk_draws++ : -1;
+}
+static void chk_submit(int wait) {
+    ChkEnt* last = &g_chk_ent[g_chk_n - 1];
+    last->list = dkCmdBufFinishList(g_cmd);
+    last->flush_after = wait ? 2 : 1;
+    for (u32 i = g_chk_sub; i < g_chk_n; i++) dkQueueSubmitCommands(g_q, g_chk_ent[i].list);
+    g_chk_sub = g_chk_n;
+    if (g_chk_n >= CHK_MAX) {   // nowhere to put what comes next: the recording ends here, as a normal list
+        if (!g_chk_bad) { g_chk_bad = 1; g_chk_why = "it had more submits than the check keeps"; }
+        g_chk_rec = 0;
+        msr_receipt("check: recording stopped early (%s)", g_chk_why);
+        return;
+    }
+    ChkEnt* e = &g_chk_ent[g_chk_n++];
+    memset(e, 0, sizeof *e);
+    e->draw = -1;   // the rest of a draw cut by the flush, or work before the next draw
+}
+
+static u64 chk_hash(const u64* p, u32 words) {
+    u64 a = 0x9E3779B97F4A7C15ull, b = 0xC2B2AE3D27D4EB4Full;
+    for (u32 i = 0; i + 1 < words; i += 2) {
+        a = (a ^ p[i]) * 0xFF51AFD7ED558CCDull;
+        b = (b ^ p[i + 1]) * 0xC4CEB9FE1A85EC53ull;
+        a ^= a >> 29; b ^= b >> 31;
+    }
+    return a ^ (b * 31);
+}
+static void chk_run_list(DkCmdList l, int idle) {
+    dkQueueSubmitCommands(g_q, l);
+    dkQueueFlush(g_q);
+    if (idle) dkQueueWaitIdle(g_q);
+}
+// Live memory into the saved copy (save 1) or back (save 0).
+static void chk_copy_all(int save) {
+    DkGpuAddr snap = dkMemBlockGetGpuAddr(g_chk_snap);
+    u64 at = 0;
+    for (int r = 0; r < g_chk_nreg; r++) {
+        DkGpuAddr live = dkMemBlockGetGpuAddr(g_chk_reg[r].mem);
+        for (u32 o = 0; o < g_chk_reg[r].size; o += 8u << 20) {
+            u32 n = g_chk_reg[r].size - o < (8u << 20) ? g_chk_reg[r].size - o : (8u << 20);
+            if (save) dkCmdBufCopyBuffer(g_chk_cmd, live + o, snap + at + o, n);
+            else dkCmdBufCopyBuffer(g_chk_cmd, snap + at + o, live + o, n);
+        }
+        at += g_chk_reg[r].size;
+    }
+    // everything written reaches memory, and nothing the replay reads is left in a cache
+    dkCmdBufBarrier(g_chk_cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_Descriptors | DkInvalidateFlags_L2Cache);
+}
+// Hashes of live memory by block into out: every block (all), or the watched ones.
+static void chk_hash_live(u64* out, int all) {
+    u8* stage = (u8*)dkMemBlockGetCpuAddr(g_chk_stage);
+    DkGpuAddr sg = dkMemBlockGetGpuAddr(g_chk_stage);
+    for (int r = 0; r < g_chk_nreg; r++) {
+        DkGpuAddr live = dkMemBlockGetGpuAddr(g_chk_reg[r].mem);
+        for (u32 o = 0; o < g_chk_reg[r].size; o += CHK_STAGE) {
+            u32 n = g_chk_reg[r].size - o < CHK_STAGE ? g_chk_reg[r].size - o : CHK_STAGE;
+            u32 b0 = g_chk_reg[r].first_blk + o / CHK_BLK, nb = (n + CHK_BLK - 1) / CHK_BLK;
+            int any = all;
+            for (u32 b = 0; b < nb && !any; b++) any = g_chk_watch[b0 + b];
+            if (!any) continue;
+            dkCmdBufCopyBuffer(g_chk_cmd, live + o, sg, n);
+            dkCmdBufBarrier(g_chk_cmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+            chk_run_list(dkCmdBufFinishList(g_chk_cmd), 1);
+            armDCacheFlush(stage, n);   // the CPU's cache may hold this memory from the last piece
+            for (u32 b = 0; b < nb; b++) {
+                if (!all && !g_chk_watch[b0 + b]) continue;
+                u32 len = n - b * CHK_BLK < CHK_BLK ? n - b * CHK_BLK : CHK_BLK;
+                out[b0 + b] = chk_hash((const u64*)(stage + b * CHK_BLK), len / 8);
+            }
+        }
+    }
+}
+// One replay: memory put back, the recorded lists with the planned wait before each entry, the
+// result hashed. Returns the number of watched (or all) blocks that differ from the reference.
+static u32 chk_replay(const u8* plan, int all, u32* first_diff) {
+    g_chk_replays++;
+    chk_copy_all(0);
+    chk_run_list(dkCmdBufFinishList(g_chk_cmd), 0);
+    u32 gp = 2;   // gpfifo entries since the last queue flush (a rough count; the queue holds 2048)
+    for (u32 i = 0; i + 1 < g_chk_n; i++) {   // the last entry was opened after the final submit and is empty
+        ChkEnt* e = &g_chk_ent[i];
+        u32 need = 1 + e->bars[DkBarrier_Full] + (plan[i] ? 2 : 0);
+        if (gp + need > 1900) { dkQueueFlush(g_q); gp = 0; }
+        if (plan[i]) dkQueueSubmitCommands(g_q, g_chk_wait[plan[i]]);
+        dkQueueSubmitCommands(g_q, e->list);
+        gp += need;
+        if (e->flush_after) { dkQueueFlush(g_q); gp = 0; if (e->flush_after == 2) dkQueueWaitIdle(g_q); }
+    }
+    dkQueueFlush(g_q);
+    dkQueueWaitIdle(g_q);
+    chk_hash_live(g_chk_cur, all);
+    u32 diff = 0;
+    for (u32 b = 0; b < g_chk_nblk; b++)
+        if ((all || g_chk_watch[b]) && g_chk_cur[b] != g_chk_ref[b]) { if (!diff && first_diff) *first_diff = b; diff++; }
+    return diff;
+}
+// Names of the images over the blocks that differ (cur against ref), for the log.
+static void chk_diff_names(char* out, size_t n) {
+    int p = 0, names = 0;
+    const DkImage* seen[8];
+    out[0] = 0;
+    for (u32 b = 0; b < g_chk_nblk && names < 8 && p < (int)n - 96; b++) {
+        if (g_chk_cur[b] == g_chk_ref[b]) continue;
+        int r = 0;
+        while (r + 1 < g_chk_nreg && b >= g_chk_reg[r + 1].first_blk) r++;
+        u32 off = (b - g_chk_reg[r].first_blk) * CHK_BLK;
+        const DkImage* img = 0;
+        for (int k = 0; k < HZ_TAB && !img; k++) {
+            HzImg* h = &g_hz[k];
+            if (h->img && h->mem == g_chk_reg[r].mem && h->off < off + CHK_BLK && off < h->off + h->size) img = h->img;
+        }
+        int dup = 0;
+        for (int k = 0; k < names; k++) if (img && seen[k] == img) dup = 1;
+        if (dup) continue;
+        char nm[96];
+        if (img) hz_name(img, nm, sizeof nm);
+        else snprintf(nm, sizeof nm, "%s at %08X", g_chk_reg[r].name, off);
+        if (img) seen[names] = img;
+        names++;
+        p += snprintf(out + p, n - p, "%s%s", p ? "; " : "", nm);
+    }
+}
+static void chk_entry_text(const ChkEnt* e, char* out, size_t n) {
+    int p = 0;
+    if (e->draw >= 0)
+        p += snprintf(out + p, n - p, "draw %d into %08X %ux%u%s%s, depth %08X, pixel shader %016llX, %u vertices, texture units on %u",
+                      e->draw, e->tgt, e->tw, e->th, e->scaled ? " (scaled)" : "", e->clear ? " (cleared first)" : "", e->dtgt,
+                      (unsigned long long)e->key, e->verts, e->tex_on);
+    else p += snprintf(out + p, n - p, "work between draws");
+    for (int k = 0; k < e->nacc && p < (int)n - 128; k++) {
+        char nm[96];
+        hz_name(e->acc_img[k], nm, sizeof nm);
+        p += snprintf(out + p, n - p, "; %s %s %s", k_hz_kind[e->acc_kind[k] & 3], e->acc_w[k] ? "writes" : "reads", nm);
+    }
+    if (p < (int)n - 64)
+        snprintf(out + p, n - p, "; waits recorded in it: %u full, %u fragments, %u primitives, %u no-wait",
+                 e->bars[DkBarrier_Full], e->bars[DkBarrier_Fragments], e->bars[DkBarrier_Primitives], e->bars[DkBarrier_None]);
+}
+static u32 chk_entry_of(u32 draw) {
+    for (u32 i = 0; i + 1 < g_chk_n; i++) if (g_chk_ent[i].draw == (int)draw) return i;
+    return 0;
+}
+// The plan: kind w before every draw entry whose draw is k or later, kind CW_REF before the forced ones.
+static void chk_plan(u32 k, const u32* forced, int nf, int w) {
+    for (u32 i = 0; i + 1 < g_chk_n; i++) {
+        int d = g_chk_ent[i].draw;
+        g_chk_plan[i] = d >= 0 && (u32)d >= k ? (u8)w : CW_NONE;
+        for (int f = 0; f < nf; f++) if (d >= 0 && (u32)d == forced[f]) g_chk_plan[i] = CW_REF;
+    }
+}
+// runs replays of the plan until one differs (returns 1) or all of tries match (0)
+static int chk_differs(int tries) {
+    for (int t = 0; t < tries; t++) if (chk_replay(g_chk_plan, 0, 0)) return 1;
+    return 0;
+}
+
+static int chk_setup(void) {
+    if (g_chk_off) return 0;
+    g_chk_off = 1;   // until set up
+    DkMemBlock regs[CHK_REGS] = {g_img, g_shadow_mem, g_vram, g_pic_mem, g_hires_mem, g_rb, g_ubo};
+    static const char* const names[CHK_REGS] = {"render targets and textures", "copy snapshots", "VRAM", "screen pictures", "scaled screen pictures", "readback", "uniforms"};
+    g_chk_nreg = 0;
+    u64 total = 0;
+    for (int r = 0; r < CHK_REGS; r++) {
+        if (!regs[r]) continue;
+        ChkReg* g = &g_chk_reg[g_chk_nreg++];
+        g->mem = regs[r];
+        g->size = dkMemBlockGetSize(regs[r]);
+        g->name = names[r];
+        g->first_blk = (u32)(total / CHK_BLK);
+        total += (g->size + CHK_BLK - 1) / CHK_BLK * (u64)CHK_BLK;
+    }
+    g_chk_nblk = (u32)(total / CHK_BLK);
+    g_chk_total = (u32)(total >> 20);
+    // the saved copy is laid out region after region at each region's own size (chk_copy_all)
+    u64 snap = 0;
+    for (int r = 0; r < g_chk_nreg; r++) snap += g_chk_reg[r].size;
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_dev, (u32)((snap + DK_MEMBLOCK_ALIGNMENT - 1) & ~(u64)(DK_MEMBLOCK_ALIGNMENT - 1)));
+    g_chk_snap = dkMemBlockCreate(&mm);
+    dkMemBlockMakerDefaults(&mm, g_dev, CHK_STAGE);
+    mm.flags = DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached;
+    g_chk_stage = g_chk_snap ? dkMemBlockCreate(&mm) : 0;
+    dkMemBlockMakerDefaults(&mm, g_dev, 8u << 20);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    g_chk_cmdmem = g_chk_stage ? dkMemBlockCreate(&mm) : 0;
+    g_chk_ent = (ChkEnt*)malloc(CHK_MAX * sizeof(ChkEnt));
+    g_chk_base = (u64*)malloc(g_chk_nblk * 8ull);
+    g_chk_ref = (u64*)malloc(g_chk_nblk * 8ull);
+    g_chk_cur = (u64*)malloc(g_chk_nblk * 8ull);
+    g_chk_watch = (u8*)malloc(g_chk_nblk);
+    g_chk_plan = (u8*)malloc(CHK_MAX);
+    if (!g_chk_snap || !g_chk_stage || !g_chk_cmdmem || !g_chk_ent || !g_chk_base || !g_chk_ref || !g_chk_cur || !g_chk_watch || !g_chk_plan) {
+        msr_receipt("check: could not get memory for it (%u MB saved copy%s); the comparison check is off this session",
+                    (unsigned)(snap >> 20), g_chk_snap ? ", which worked" : ", which failed");
+        if (g_chk_cmdmem) dkMemBlockDestroy(g_chk_cmdmem);
+        if (g_chk_stage) dkMemBlockDestroy(g_chk_stage);
+        if (g_chk_snap) dkMemBlockDestroy(g_chk_snap);
+        g_chk_cmdmem = g_chk_stage = g_chk_snap = 0;
+        return 0;
+    }
+    DkCmdBufMaker cm;
+    dkCmdBufMakerDefaults(&cm, g_dev);
+    g_chk_cmd = dkCmdBufCreate(&cm);
+    g_chk_off = 0;
+    msr_receipt("check: set up: %u MB of picture memory in %d regions saved and compared in %u KB blocks", (unsigned)(snap >> 20), g_chk_nreg, CHK_BLK >> 10);
+    return 1;
+}
+static void chk_cmd_reset(void) {
+    dkCmdBufClear(g_chk_cmd);
+    dkCmdBufAddMemory(g_chk_cmd, g_chk_cmdmem, 0, 8u << 20);
+    for (int k = 1; k < CW_KINDS; k++) {
+        static const u8 mode[CW_KINDS] = {0, DkBarrier_Full, DkBarrier_Full, DkBarrier_Primitives, DkBarrier_Fragments, DkBarrier_Primitives, DkBarrier_None, DkBarrier_Fragments};
+        static const u32 inv[CW_KINDS] = {0, DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_Descriptors, 0, 0, DkInvalidateFlags_Image,
+                                          DkInvalidateFlags_Descriptors, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors};
+        dkCmdBufBarrier(g_chk_cmd, (DkBarrier)mode[k], inv[k]);
+        g_chk_wait[k] = dkCmdBufFinishList(g_chk_cmd);
+    }
+}
+static void chk_start(void) {
+    if (!g_chk_ent && !chk_setup()) return;
+    mutexLock(g_qlock);
+    dkQueueWaitIdle(g_q);   // the GPU's picture memory is what the next picture starts from
+    chk_cmd_reset();
+    chk_copy_all(1);
+    chk_run_list(dkCmdBufFinishList(g_chk_cmd), 1);
+    memset(g_chk_watch, 0, g_chk_nblk);
+    chk_hash_live(g_chk_base, 1);
+    mutexUnlock(g_qlock);
+    g_program_uploaded = ~0u;   // the vertex program copy goes into the ring again, inside the recording
+    g_chk_n = 1;
+    memset(&g_chk_ent[0], 0, sizeof g_chk_ent[0]);
+    g_chk_ent[0].draw = -1;
+    g_chk_sub = 0;
+    g_chk_draws = g_chk_chunks = g_chk_dyn_moves = g_chk_desc_moves = 0;
+    g_chk_bad = 0;
+    g_chk_why = "";
+    g_clean = 0;
+    draw_state_forget();
+    g_bound_color = g_bound_depth = 0;
+    g_chk_rec = 1;
+}
+static void chk_log_draw(const char* what, u32 draw) {
+    u32 i = chk_entry_of(draw);
+    char t[640];
+    chk_entry_text(&g_chk_ent[i], t, sizeof t);
+    msr_receipt("check: %s: %s", what, t);
+    // the steps before it back to the last one that had a full wait in it (at most 6): one of them
+    // wrote or read what this draw uses with nothing making the GPU finish it first
+    for (int back = 1; back <= 6 && i >= (u32)back; back++) {
+        const ChkEnt* e = &g_chk_ent[i - back];
+        chk_entry_text(e, t, sizeof t);
+        msr_receipt("check:   %d step%s before: %s", back, back > 1 ? "s" : "", t);
+        if (e->bars[DkBarrier_Full]) break;
+    }
+}
+static void chk_run(void) {
+    u64 t0 = armGetSystemTick();
+    unsigned r0 = g_chk_replays;
+    u32 D = g_chk_draws, E = g_chk_n - 1, fd = 0;
+    char names[640];
+    msr_receipt("check %d: recorded a picture of %u draws in %u steps; replaying it", g_chk_runs + 1, D, E);
+    mutexLock(g_qlock);
+    // the reference: a full wait before every draw
+    chk_plan(0, 0, 0, CW_REF);
+    memset(g_chk_watch, 0, g_chk_nblk);
+    chk_replay(g_chk_plan, 1, 0);
+    memcpy(g_chk_ref, g_chk_cur, g_chk_nblk * 8ull);
+    u32 written = 0;
+    for (u32 b = 0; b < g_chk_nblk; b++) if (g_chk_ref[b] != g_chk_base[b]) { g_chk_watch[b] = 1; written++; }
+    u32 rd = chk_replay(g_chk_plan, 1, &fd);
+    if (rd) {
+        chk_diff_names(names, sizeof names);
+        msr_receipt("check: the reference replay (a full wait before every draw) came out different twice in %u blocks, so this picture can't be compared: %s", rd, names);
+        goto done;
+    }
+    {
+        u32 diff = 0, first = 0;
+        int hits = 0;
+        chk_plan(D, 0, 0, CW_NONE);   // no waits added: the picture as recorded
+        for (int run = 0; run < 8; run++) {
+            u32 d = chk_replay(g_chk_plan, 1, &fd);
+            if (!d) continue;
+            hits++;
+            if (!diff) {
+                diff = d;
+                first = (u32)run + 1;
+                chk_diff_names(names, sizeof names);
+                for (u32 b = 0; b < g_chk_nblk; b++) if (g_chk_cur[b] != g_chk_ref[b]) g_chk_watch[b] = 1;
+            }
+        }
+        if (!diff) {
+            msr_receipt("check: the picture as recorded matched the reference in 8 replays (%u MB written by the picture); nothing to find in this picture", written * (CHK_BLK >> 10) >> 10);
+            goto done;
+        }
+        // how often it shows decides how many replays a "matches" needs (a 5% chance of missing it, 12 at most)
+        int tries = 1;
+        {
+            double miss = 1.0 - hits / 8.0, m = miss;
+            while (m > 0.05 && tries < 12) { m *= miss; tries++; }
+        }
+        msr_receipt("check: the picture as recorded differs from the reference in %d of 8 replays (first in replay %u, %u blocks); each test below is run up to %d times; what differs: %s",
+                    hits, first, diff, tries, names);
+        // the search: waits before every draw from k on (plus the ones found) match, from k + 1 on do not
+        u32 found[4];
+        int nf = 0;
+        if (!D) msr_receipt("check: the picture has no draws to search");
+        while (D && nf < 4) {
+            if (nf) {   // with the waits found so far, is anything left?
+                chk_plan(D, found, nf, CW_NONE);
+                if (!chk_differs(tries)) { msr_receipt("check: with a wait before the draw%s found and none elsewhere, the picture matched the reference in %d replays", nf > 1 ? "s" : "", tries); break; }
+                msr_receipt("check: with a wait before the draw%s found, the picture still differs; searching again", nf > 1 ? "s" : "");
+            }
+            u32 lo = 0, hi = D;
+            while (hi - lo > 1) {
+                u32 mid = lo + (hi - lo) / 2;
+                chk_plan(mid, found, nf, CW_REF);
+                if (chk_differs(tries)) hi = mid; else lo = mid;
+            }
+            int dup = 0;
+            for (int f = 0; f < nf; f++) if (found[f] == lo) dup = 1;
+            if (dup) { msr_receipt("check: the search came back to draw %u again; stopping (the difference may come and go between replays)", lo); break; }
+            found[nf++] = lo;
+            chk_log_draw("a wait is needed before", lo);
+        }
+        if (nf) g_chk_found++;
+        if (nf == 4) {   // after the fourth: is that all?
+            chk_plan(D, found, nf, CW_NONE);
+            msr_receipt("check: with a wait before the 4 draws found and none elsewhere, the picture %s", chk_differs(tries) ? "still differs (more draws need one than the check searches for)" : "matched the reference");
+        }
+        // which wait is enough before each one found (the others keep the full one)
+        for (int f = 0; f < nf; f++) {
+            char line[512];
+            int p = snprintf(line, sizeof line, "check: before draw %u:", found[f]);
+            for (int w = CW_FULL; w < CW_KINDS; w++) {
+                chk_plan(D, found, nf, CW_NONE);
+                g_chk_plan[chk_entry_of(found[f])] = (u8)w;
+                int bad = chk_differs(tries);
+                p += snprintf(line + p, sizeof line - p, " %s %s;", k_cw_name[w], bad ? "NOT enough" : "enough");
+            }
+            msr_receipt("%s", line);
+        }
+    }
+done:
+    // what the game goes on with: the reference picture
+    chk_plan(0, 0, 0, CW_REF);
+    chk_replay(g_chk_plan, 0, 0);
+    mutexUnlock(g_qlock);
+    msr_receipt("check %d: done in %.0f ms, %u replays", g_chk_runs + 1, armTicksToNs(armGetSystemTick() - t0) / 1e6, g_chk_replays - r0);
+}
+static void chk_latch(void) {
+    if (g_chk_rec) {   // the recorded picture is complete (flush(0) just submitted its last entry)
+        g_chk_rec = 0;
+        if (g_chk_bad) msr_receipt("check %d: the recorded picture can't be replayed: %s", g_chk_runs + 1, g_chk_why);
+        else chk_run();
+        g_chk_runs++;
+        mutexLock(g_qlock);
+        dkQueueWaitIdle(g_q);
+        mutexUnlock(g_qlock);
+        g_list_n = 0;
+        dkCmdBufClear(g_cmd);
+        cmd_add_chunk();
+        g_clean = 0;
+        draw_state_forget();
+        g_bound_color = g_bound_depth = 0;
+        return;
+    }
+    if (g_chk_off || g_chk_runs >= CHK_CHECKS || g_chk_found >= 3) return;
+    if (!g_desc_shared && !g_chk_runs) {   // said once, so a receipt with no check lines explains itself
+        static int said;
+        if (!said) { said = 1; msr_receipt("check: the comparison check runs only with Texture bindings on Shared"); }
+    }
+    if (!g_desc_shared || !g_desc_mem || g_probe_on || g_ab_on || g_cap_req || g_cap_pass || g_cap_trace || g_gpu_test || g_shared_test) return;
+    u64 now = armTicksToNs(armGetSystemTick());
+    if (!g_chk_next_ns) { g_chk_next_ns = now + CHK_FIRST_NS; return; }
+    if (now < g_chk_next_ns) return;
+    g_chk_next_ns = now + CHK_EVERY_NS;
+    chk_start();
 }

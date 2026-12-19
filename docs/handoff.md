@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-17 (0.5.1s).
+on 2026-12-19 (0.5.1u).
 
 ## What this is
 
@@ -223,16 +223,59 @@ the flicker's own conditions; GPU test 14 "Shared: idle each submit" (CPU waits 
 and 15 "Shared: GPU wait at each batch" (a full barrier at each list's first Shared draw, the CPU
 does not wait), to split 12's two effects; the guard also covers command memory chunks.
 
+0.5.1s results (Alec, 2026-12-19): 7 "Shared: wait" stopped the flicker but the menu crawled and
+the game crashed; 8 new cache flickered; 9 both and 10 rebind stopped it (title screen, speed not
+measured); 12 idle each picture flickered (29 frames); 13 general shader showed none but ran at 1.4
+to 2.6 pictures/s; 14 idle each submit flickered (11 frames); 15 GPU wait at each batch flickered (62
+frames). run023: State uploads Every draw, Draw state Full and Skip unseen work Off each still
+flicker (0.5.1t, which forced them off under Shared, was built and dropped).
+
+deko3d source (devkitPro/deko3d, source/maxwell/gpu_base.cpp, read 2026-12-19): DkBarrier_Full is
+only a host wait (SetReference, a new gpfifo entry with NoPrefetch); with no flags it clears no
+cache. Fragments is FragmentBarrier plus WFI, Primitives is a 3D WaitForIdle. The descriptor
+invalidate is InvalidateTextureHeaderCacheNoWfi and InvalidateSamplerCacheNoWfi in every mode.
+dkCmdBufBindImageDescriptorSet sets SetTexHeaderPool on 3D and compute. So 7 ending the flicker with
+no cache cleared means a wait alone is enough; with 14 ruling out slots carried between lists, stale
+descriptor slots are not the cause. Some draw in a list needs a wait before it that it does not get,
+outside what the 0.5.1o checker tracks (it compares images by memory and found 0).
+
+0.5.1u (to be uploaded):
+- Light waits: g_tex_written has two bits. A picture the 3D engine drew (target switch) gets
+  DkBarrier_Fragments + image cache clear before the next draw (tex_wait); a copy-engine write
+  (surface upload, texture upload, light tables) keeps the full wait. The 0.5.1l and 0.5.1n waits
+  are unchanged
+- Receipt line "waits (0.5.1u)" in the 5 s report: barriers per top-screen picture by kind, light
+  waits by kind, image descriptors written per picture
+- The comparison check (dk_pica.c, "0.5.1u: the comparison check", ChkEnt, chk_*): automatic with
+  Texture bindings Shared and no GPU test, first 20 s after Shared is seen, then every 15 s, at most
+  12 checks, stops after 3 that found a draw. At a top-screen latch it waits for GPU idle and saves
+  all GPU picture memory (g_img, shadow, VRAM, screen pictures, scaled pictures, readback, uniforms,
+  about 180 MB, allocated on the first check) and hashes it in 64 KB blocks. The next picture is
+  recorded with each draw starting its own command list (chk_split in dk_draw; flushes go through
+  chk_submit; the command buffer is not cleared until the check ends; ring, slot and command memory
+  wraps mark the recording unusable). At the next top-screen latch the queue lock is held and the
+  picture is replayed from the saved memory: twice with a full wait before every draw (the
+  reference, must match itself), 8 times as recorded (how often it differs sets the repeats per
+  test for a 5% miss chance, at most 12), then a binary search on "waits before every draw from k
+  on" for the draw that needs one, up to 4 draws, then which of 6 lighter waits is enough before
+  each. Last, a reference replay, so the game goes on from a correct picture. The game pauses while
+  a check runs. Receipt lines start "check". Lines name the draw (target, size, depth, shader key,
+  vertices, textures on), what it reads and writes, the up to 6 steps before it back to a full
+  wait, and the images over the blocks that differ
+- Not compiled with devkitPro in the sandbox: a host clang and gcc syntax pass against libnx and
+  deko3d headers (stub dk_shaders.h) showed no new errors or warnings
+
 ## Next step
 
-Alec's 0.5.1s session at the pause screen with Shared: Off, then 12, 14, 15, 13, then the Draw probe.
-Reading it: guard hits name the buffer (fix its ring or fence). 15 stopping the flicker: GPU-side
-ordering between batches, no CPU write involved. Only 12 or 14 stopping it: a CPU write while the GPU
-is busy (the guard should name it). 13 stopping it: the specialized shaders. The probe, now with no
-waits, names the wrong draws if the general shader does not hide the flicker. Then make Shared the
-default and strip the testing code (startup self-tests, hitch lines, layout dumps, the GPU test
-row's Shared tests, the checker, the probe, the guard) but keep Draw state Check and the waits from
-0.5.1l and 0.5.1n.
+Alec's 0.5.1u session: Texture bindings Shared, GPU test off, play the main menu and gameplay for a
+few minutes so the checks run. Read the "check" lines: the draw that needs a wait, what it reads and
+the steps before it, and which light wait is enough. Fix that wait in dk_draw (the lightest one the
+check found enough), then make Shared the default and strip the testing code (startup self-tests,
+hitch lines, layout dumps, the GPU test row's Shared tests 7 to 15, the hazard checker, the draw
+probe and its shader job, the overwrite guard, the command chunk guard, the comparison check, the
+probe uniform at g_ubo+0x1200) but keep Draw state Check and the waits from 0.5.1l and 0.5.1n.
+If every check says "nothing to find in this picture" or "reference ... came out different", the
+check lines say which, and that is the lead for the next build.
 
 ## Touch menus: what other ports do (researched Dec 2026)
 

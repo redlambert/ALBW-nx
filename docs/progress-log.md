@@ -2,6 +2,19 @@
 
 Newest first.
 
+## 2026-12-19: 0.5.1u, light waits and the comparison check (0.5.1s tests, run023, deko3d source)
+
+- 0.5.1s tests: "Shared: wait" (a full barrier before every Shared draw, no cache clear) stopped the
+  flicker; "new cache" (descriptor and image caches cleared with no wait) did not; idle each picture,
+  idle each submit and a GPU wait at each batch did not. run023: turning off ALBW's shortcuts did not
+- deko3d's source: DkBarrier_Full clears nothing without flags, and every descriptor invalidate is the
+  no-wait kind. So a wait alone ends the flicker, and stale descriptor slots are ruled out (the earlier
+  plan's push-data descriptor writes and slot reuse were dropped for that reason)
+- 0.5.1u: light waits (Fragments after a draw-made picture, full only after copy-engine writes), a
+  receipt line of waits per picture, and the comparison check: one picture recorded draw by draw,
+  replayed on the GPU from saved memory with and without waits to find the draw that needs one and
+  the lightest wait that is enough there. Details in handoff.md
+
 ## 2026-12-17: 0.5.1s, the probe without waits, the waits split (gap check of 0.5.1r)
 
 - 0.5.1r's gap: if idling stopped the flicker with the guard quiet, nothing would name the work
