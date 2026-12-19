@@ -110,7 +110,7 @@ typedef struct {
     u8 nacc, clear;
     u8 bars[5];           // barriers recorded in it, by DkBarrier
     u32 tgt, tw, th, dtgt, verts;
-    u8 scaled, tex_on;
+    u8 scaled, tex_on, cat;   // cat: CAT_ bit of the draw (0.5.1v)
     u64 key;
     const DkImage* acc_img[CHK_ACC];
     u8 acc_kind[CHK_ACC], acc_w[CHK_ACC];
@@ -129,6 +129,25 @@ static void chk_access(const DkImage* img, int write, int kind) {
 static void chk_split(int is_draw);   // a new entry (the next draw's commands start a new list)
 static void chk_submit(int wait);      // from flush_body: the recorded entries go to the queue
 static void chk_latch(void);           // from dk_latch (top screen): starts or ends a recording
+// 0.5.1v: draws in three kinds, from run025 (the draws the check named were mostly UI and text, and
+// Alec sees the flicker only on UI and text, never on models): UI and text (lighting off, every
+// texture from main memory, or none), layer passes (a texture that is a render target, a snapshot of
+// one or a large screen picture: the glow and copy passes the top screen is built with), and the
+// rest (models). draw_cat is after the large screen pictures' code.
+#define CAT_UI 1
+#define CAT_LAYER 2
+#define CAT_OTHER 4
+static int draw_cat(DkImage* const tex[3], u32 on, int lit);
+static unsigned g_cat_n[3];   // draws per kind, per report
+// The waits the check tries (CW_) and the fix uses. The table is here for dk_draw.
+enum { CW_NONE, CW_REF, CW_FULL, CW_PRIM, CW_FRAG, CW_PRIM_DESC, CW_NOWAIT_CLEAR, CW_FRAG_DESC, CW_KINDS };
+static const u8 k_cw_mode[CW_KINDS] = {0, DkBarrier_Full, DkBarrier_Full, DkBarrier_Primitives, DkBarrier_Fragments, DkBarrier_Primitives, DkBarrier_None, DkBarrier_Fragments};
+static const u32 k_cw_inv[CW_KINDS] = {0, DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_Descriptors, 0, 0, DkInvalidateFlags_Image,
+                                       DkInvalidateFlags_Descriptors, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors};
+// 0.5.1v: the fix the check chose (chk_choose): this wait before every Shared draw of these kinds
+static int g_fix_set, g_fix_w;
+static void chk_fix_text(char* out, size_t n);
+static unsigned g_fix_waits;   // per report
 // 0.5.1u: barriers per picture, by kind, for the receipt
 static unsigned g_bar_n[5], g_light_frag, g_light_full, g_rep_pics, g_rep_desc_img;
 
@@ -1636,6 +1655,12 @@ void dkr_hz_report(void) {
         msr_receipt("  waits (0.5.1u), texture bindings %s, per picture: %.1f full, %.1f fragments, %.1f primitives, %.1f with no wait; light waits before draws: %.1f fragments, %.1f full (after a copy); %.1f image descriptors written",
                     g_desc_shared ? "Shared" : "Per draw", g_bar_n[DkBarrier_Full] / pics, g_bar_n[DkBarrier_Fragments] / pics, g_bar_n[DkBarrier_Primitives] / pics,
                     g_bar_n[DkBarrier_None] / pics, g_light_frag / pics, g_light_full / pics, g_rep_desc_img / pics);
+        char t[160];
+        chk_fix_text(t, sizeof t);
+        msr_receipt("  draw kinds (0.5.1v) per picture: %.1f UI and text, %.1f layer passes, %.1f other; fix: %s, %.1f of its waits per picture",
+                    g_cat_n[0] / pics, g_cat_n[1] / pics, g_cat_n[2] / pics, t, g_fix_waits / pics);
+        memset(g_cat_n, 0, sizeof g_cat_n);
+        g_fix_waits = 0;
         memset(g_bar_n, 0, sizeof g_bar_n);
         g_light_frag = g_light_full = g_rep_pics = g_rep_desc_img = 0;
     }
@@ -3260,6 +3285,16 @@ static int dk_draw(int indexed) {
     // new list has none of the kept binds
     if (fast && g_flushes != f_entry) { fast = 0; vals_same = 0; }
     // ---- phase C: commands
+    {   // 0.5.1v: the draw's kind (CAT_), counted, kept for the check, and the fix's wait before it
+        int cat = draw_cat(tex, r[0x80] & 7, (r[0x8F] & 1) && !(r[0x1C6] & 1));
+        g_cat_n[cat == CAT_UI ? 0 : cat == CAT_LAYER ? 1 : 2]++;
+        if (g_chk_rec && g_chk_n) g_chk_ent[g_chk_n - 1].cat = (u8)cat;
+        if (shared && g_fix_set & cat) {
+            dkCmdBufBarrier(g_cmd, (DkBarrier)k_cw_mode[g_fix_w], k_cw_inv[g_fix_w]);
+            g_cap_pre |= CAP_PRE_BARRIER;
+            g_fix_waits++;
+        }
+    }
     {   // 0.5.1j: draw time by render target (dkr_target_report)
         int slot = (int)(cs - g_surf);
         ts_mark(slot >= 0 && slot < MAX_SURF ? TS_SURF0 + slot : TS_DRAW);
@@ -5098,7 +5133,6 @@ void dkr_scaler_selftest(void) {
 #define CHK_CHECKS 12                 // checks per session at most
 #define CHK_FIRST_NS 20000000000ull   // the first check this long after Shared is first seen
 #define CHK_EVERY_NS 15000000000ull
-enum { CW_NONE, CW_REF, CW_FULL, CW_PRIM, CW_FRAG, CW_PRIM_DESC, CW_NOWAIT_CLEAR, CW_FRAG_DESC, CW_KINDS };
 static const char* const k_cw_name[CW_KINDS] = {"no wait", "full wait with image, shader and descriptor caches cleared", "full wait, nothing cleared",
     "Primitives wait", "Fragments wait with image cache cleared", "Primitives wait with descriptor caches cleared",
     "image and descriptor caches cleared with no wait", "Fragments wait with image and descriptor caches cleared"};
@@ -5336,10 +5370,7 @@ static void chk_cmd_reset(void) {
     dkCmdBufClear(g_chk_cmd);
     dkCmdBufAddMemory(g_chk_cmd, g_chk_cmdmem, 0, 8u << 20);
     for (int k = 1; k < CW_KINDS; k++) {
-        static const u8 mode[CW_KINDS] = {0, DkBarrier_Full, DkBarrier_Full, DkBarrier_Primitives, DkBarrier_Fragments, DkBarrier_Primitives, DkBarrier_None, DkBarrier_Fragments};
-        static const u32 inv[CW_KINDS] = {0, DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_Descriptors, 0, 0, DkInvalidateFlags_Image,
-                                          DkInvalidateFlags_Descriptors, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors};
-        dkCmdBufBarrier(g_chk_cmd, (DkBarrier)mode[k], inv[k]);
+        dkCmdBufBarrier(g_chk_cmd, (DkBarrier)k_cw_mode[k], k_cw_inv[k]);
         g_chk_wait[k] = dkCmdBufFinishList(g_chk_cmd);
     }
 }
@@ -5380,6 +5411,34 @@ static void chk_log_draw(const char* what, u32 draw) {
         if (e->bars[DkBarrier_Full]) break;
     }
 }
+#define CHK_RUNS 6   // replays per test
+static int g_chk_fix_ok;   // checks in a row that matched with the fix on
+static const char* const k_cw_live[CW_KINDS] = {"none", "full wait with caches cleared", "full wait", "Primitives wait", "Fragments wait",
+    "Primitives wait with descriptor caches cleared", "cache clears with no wait", "Fragments wait with descriptor caches cleared"};
+static void chk_plan_cat(int set, int w) {
+    for (u32 i = 0; i + 1 < g_chk_n; i++) g_chk_plan[i] = g_chk_ent[i].draw >= 0 && (g_chk_ent[i].cat & set) ? (u8)w : CW_NONE;
+}
+static void chk_fix_text(char* out, size_t n) {
+    if (!g_fix_set) { snprintf(out, n, "none"); return; }
+    snprintf(out, n, "%s before %s", k_cw_live[g_fix_w],
+             g_fix_set == CAT_UI ? "UI and text draws" : g_fix_set == (CAT_UI | CAT_LAYER) ? "UI, text and layer-pass draws" : "every draw");
+}
+// The lightest wait that held for the smallest set becomes the fix (added to any fix already on:
+// the recorded picture had that one's waits in it already).
+static void chk_choose(int set, int w) {
+    char t[160];
+    if (set < 0) { chk_fix_text(t, sizeof t); msr_receipt("fix: no test held; the fix stays as it was (%s)", t); return; }
+    int nset = g_fix_set | set, nw = w;
+    if (g_fix_set) {   // keep the stronger of the two waits (the order of ws: REF, FULL, PRIM, FRAG, NOWAIT_CLEAR)
+        static const int rank[CW_KINDS] = {0, 5, 4, 3, 2, 0, 1, 0};
+        if (rank[g_fix_w] > rank[nw]) nw = g_fix_w;
+    }
+    g_fix_set = nset;
+    g_fix_w = nw;
+    g_chk_fix_ok = 0;
+    chk_fix_text(t, sizeof t);
+    msr_receipt("fix: from now on, %s (Shared only, until the game is closed)", t);
+}
 static void chk_run(void) {
     u64 t0 = armGetSystemTick();
     unsigned r0 = g_chk_replays;
@@ -5401,10 +5460,13 @@ static void chk_run(void) {
         goto done;
     }
     {
+        // 0.5.1v: the picture as recorded (with the fix's waits, when one is on), 6 replays
+        int cats[3] = {0, 0, 0};
+        for (u32 i = 0; i + 1 < g_chk_n; i++) if (g_chk_ent[i].draw >= 0) cats[g_chk_ent[i].cat == CAT_UI ? 0 : g_chk_ent[i].cat == CAT_LAYER ? 1 : 2]++;
         u32 diff = 0, first = 0;
         int hits = 0;
-        chk_plan(D, 0, 0, CW_NONE);   // no waits added: the picture as recorded
-        for (int run = 0; run < 8; run++) {
+        chk_plan_cat(0, CW_NONE);
+        for (int run = 0; run < CHK_RUNS; run++) {
             u32 d = chk_replay(g_chk_plan, 1, &fd);
             if (!d) continue;
             hits++;
@@ -5415,57 +5477,50 @@ static void chk_run(void) {
                 for (u32 b = 0; b < g_chk_nblk; b++) if (g_chk_cur[b] != g_chk_ref[b]) g_chk_watch[b] = 1;
             }
         }
+        char fixtxt[160];
+        chk_fix_text(fixtxt, sizeof fixtxt);
+        msr_receipt("check: the picture has %d UI and text draws, %d layer passes, %d other draws; fix on: %s", cats[0], cats[1], cats[2], fixtxt);
         if (!diff) {
-            msr_receipt("check: the picture as recorded matched the reference in 8 replays (%u MB written by the picture); nothing to find in this picture", written * (CHK_BLK >> 10) >> 10);
+            msr_receipt("check: the picture as recorded matched the reference in %d replays (%u MB written by the picture)", CHK_RUNS, written * (CHK_BLK >> 10) >> 10);
+            if (g_fix_set) g_chk_fix_ok++;
             goto done;
         }
-        // how often it shows decides how many replays a "matches" needs (a 5% chance of missing it, 12 at most)
-        int tries = 1;
-        {
-            double miss = 1.0 - hits / 8.0, m = miss;
-            while (m > 0.05 && tries < 12) { m *= miss; tries++; }
-        }
-        msr_receipt("check: the picture as recorded differs from the reference in %d of 8 replays (first in replay %u, %u blocks); each test below is run up to %d times; what differs: %s",
-                    hits, first, diff, tries, names);
-        // the search: waits before every draw from k on (plus the ones found) match, from k + 1 on do not
-        u32 found[4];
-        int nf = 0;
-        if (!D) msr_receipt("check: the picture has no draws to search");
-        while (D && nf < 4) {
-            if (nf) {   // with the waits found so far, is anything left?
-                chk_plan(D, found, nf, CW_NONE);
-                if (!chk_differs(tries)) { msr_receipt("check: with a wait before the draw%s found and none elsewhere, the picture matched the reference in %d replays", nf > 1 ? "s" : "", tries); break; }
-                msr_receipt("check: with a wait before the draw%s found, the picture still differs; searching again", nf > 1 ? "s" : "");
+        g_chk_fix_ok = 0;
+        g_chk_found++;
+        msr_receipt("check: the picture as recorded differs from the reference in %d of %d replays (first in replay %u, %u blocks); what differs: %s",
+                    hits, CHK_RUNS, first, diff, names);
+        {   // the first 3 UI and text draws of the picture, as the check sees them (to confirm the kinds)
+            int shown = 0;
+            for (u32 i = 0; i + 1 < g_chk_n && shown < 3; i++) {
+                if (g_chk_ent[i].draw < 0 || g_chk_ent[i].cat != CAT_UI) continue;
+                char t[640];
+                chk_entry_text(&g_chk_ent[i], t, sizeof t);
+                msr_receipt("check:   UI and text draw sample: %s", t);
+                shown++;
             }
-            u32 lo = 0, hi = D;
-            while (hi - lo > 1) {
-                u32 mid = lo + (hi - lo) / 2;
-                chk_plan(mid, found, nf, CW_REF);
-                if (chk_differs(tries)) hi = mid; else lo = mid;
-            }
-            int dup = 0;
-            for (int f = 0; f < nf; f++) if (found[f] == lo) dup = 1;
-            if (dup) { msr_receipt("check: the search came back to draw %u again; stopping (the difference may come and go between replays)", lo); break; }
-            found[nf++] = lo;
-            chk_log_draw("a wait is needed before", lo);
         }
-        if (nf) g_chk_found++;
-        if (nf == 4) {   // after the fourth: is that all?
-            chk_plan(D, found, nf, CW_NONE);
-            msr_receipt("check: with a wait before the 4 draws found and none elsewhere, the picture %s", chk_differs(tries) ? "still differs (more draws need one than the check searches for)" : "matched the reference");
-        }
-        // which wait is enough before each one found (the others keep the full one)
-        for (int f = 0; f < nf; f++) {
-            char line[512];
-            int p = snprintf(line, sizeof line, "check: before draw %u:", found[f]);
-            for (int w = CW_FULL; w < CW_KINDS; w++) {
-                chk_plan(D, found, nf, CW_NONE);
-                g_chk_plan[chk_entry_of(found[f])] = (u8)w;
-                int bad = chk_differs(tries);
-                p += snprintf(line + p, sizeof line - p, " %s %s;", k_cw_name[w], bad ? "NOT enough" : "enough");
+        // the grid: one kind of wait before every draw of a set, each run until it differs or CHK_RUNS times
+        static const int sets[3] = {CAT_UI, CAT_UI | CAT_LAYER, CAT_UI | CAT_LAYER | CAT_OTHER};
+        static const char* const set_name[3] = {"UI and text draws", "UI, text and layer-pass draws", "every draw"};
+        static const int ws[5] = {CW_REF, CW_FULL, CW_PRIM, CW_FRAG, CW_NOWAIT_CLEAR};   // strongest first
+        int best_set = -1, best_w = -1;
+        for (int si = 0; si < 3; si++) {
+            char line[700];
+            int p = snprintf(line, sizeof line, "check: a wait before %s:", set_name[si]);
+            int ref_failed = 0, lightest = -1;
+            for (int wi = 0; wi < 5; wi++) {
+                if (ref_failed) { p += snprintf(line + p, sizeof line - p, " %s not tried;", k_cw_name[ws[wi]]); continue; }
+                chk_plan_cat(sets[si], ws[wi]);
+                int bad_in = 0;
+                for (int t = 0; t < CHK_RUNS && !bad_in; t++) if (chk_replay(g_chk_plan, 0, 0)) bad_in = t + 1;
+                if (bad_in) p += snprintf(line + p, sizeof line - p, " %s differs (replay %d);", k_cw_name[ws[wi]], bad_in);
+                else { p += snprintf(line + p, sizeof line - p, " %s HELD (%d of %d);", k_cw_name[ws[wi]], CHK_RUNS, CHK_RUNS); lightest = ws[wi]; }
+                if (bad_in && wi == 0) ref_failed = 1;
             }
             msr_receipt("%s", line);
+            if (best_set < 0 && lightest >= 0) { best_set = sets[si]; best_w = lightest; }
         }
+        chk_choose(best_set, best_w);
     }
 done:
     // what the game goes on with: the reference picture
@@ -5491,7 +5546,12 @@ static void chk_latch(void) {
         g_bound_color = g_bound_depth = 0;
         return;
     }
-    if (g_chk_off || g_chk_runs >= CHK_CHECKS || g_chk_found >= 3) return;
+    if (g_chk_off || g_chk_runs >= CHK_CHECKS) return;
+    if (g_chk_fix_ok >= 2) {   // 0.5.1v: the fix held in 2 checks in a row: no more pauses this session
+        static int said;
+        if (!said) { said = 1; char t[160]; chk_fix_text(t, sizeof t); msr_receipt("check: the fix (%s) matched the reference in 2 checks in a row; no more checks this session", t); }
+        return;
+    }
     if (!g_desc_shared && !g_chk_runs) {   // said once, so a receipt with no check lines explains itself
         static int said;
         if (!said) { said = 1; msr_receipt("check: the comparison check runs only with Texture bindings on Shared"); }
@@ -5502,4 +5562,26 @@ static void chk_latch(void) {
     if (now < g_chk_next_ns) return;
     g_chk_next_ns = now + CHK_EVERY_NS;
     chk_start();
+}
+
+// 0.5.1v: a draw's kind (CAT_, see draw_cat's declaration)
+static int draw_cat(DkImage* const tex[3], u32 on, int lit) {
+    int layer = 0, vram = 0;
+    for (int u = 0; u < 3; u++) {
+        const DkImage* im = tex[u];
+        if (!im || !((on >> u) & 1)) continue;
+        const u8* p = (const u8*)im;
+        if (p >= (const u8*)g_surf && p < (const u8*)(g_surf + MAX_SURF)) { layer = 1; continue; }
+        if (p >= (const u8*)g_shadow && p < (const u8*)(g_shadow + SHADOW_N)) { layer = 1; continue; }
+        if (p >= (const u8*)g_hires_img && p < (const u8*)(g_hires_img + HIRES_N)) { layer = 1; continue; }
+        if (p >= (const u8*)g_tex && p < (const u8*)(g_tex + MAX_TEX)) {
+            const Tex* t = &g_tex[(p - (const u8*)g_tex) / sizeof(Tex)];
+            if (in_vram(t->addr, 1)) vram = 1;
+            continue;
+        }
+        vram = 1;   // an HD texture or anything else: counted with the models
+    }
+    if (layer) return CAT_LAYER;
+    if (!lit && !vram) return CAT_UI;
+    return CAT_OTHER;
 }

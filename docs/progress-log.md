@@ -2,6 +2,14 @@
 
 Newest first.
 
+## 2026-12-19: 0.5.1v, waits by draw kind and a fix the check chooses (run025)
+
+- run025 (0.5.1u): replays reproduce a difference in 3 of 5 pictures, but no small set of draws
+  explains it; most draws named were UI and text, and Alec sees flicker only on UI and text
+- 0.5.1v: draws sorted into UI and text, layer passes and the rest; the check tries a wait before each
+  kind in 5 strengths and puts the lightest one that held on live for the session, then confirms it
+  in later checks. Details in handoff.md
+
 ## 2026-12-19: 0.5.1u, light waits and the comparison check (0.5.1s tests, run023, deko3d source)
 
 - 0.5.1s tests: "Shared: wait" (a full barrier before every Shared draw, no cache clear) stopped the

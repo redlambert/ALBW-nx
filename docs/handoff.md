@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-19 (0.5.1u).
+on 2026-12-19 (0.5.1v).
 
 ## What this is
 
@@ -265,17 +265,39 @@ outside what the 0.5.1o checker tracks (it compares images by memory and found 0
 - Not compiled with devkitPro in the sandbox: a host clang and gcc syntax pass against libnx and
   deko3d headers (stub dk_shaders.h) showed no new errors or warnings
 
+run025 (0.5.1u, Shared, stock clocks): 5 checks. Checks 1 and 4 matched the reference in 8 of 8
+replays; 2, 3 and 5 differed in 8, 7 and 8 of 8 (the top screen's target 1F0BB880, the large screen
+picture made from it, and the VRAM written from it). The binary search named different draws each
+time and 4 waits never made it match: the difference is spread over many draws, not one. 8 of the 11
+draws it named were UI and text draws (6 to 24 vertices, textures from main memory, one a 512x1024
+4-bit texture, likely the font), 3 were model draws. Light waits: about 1 per picture became a
+Fragments wait; 30 to 45 full waits per picture remain, all after texture uploads mid-picture. Speed:
+59 to 60 in most places, 40 to 43 in busy spots. Alec: the flicker is only ever UI and text, never
+models. The "eyes: left 0, right N" receipt line: with 3D off both eyes are one target, and
+eye_reuse.c counts such draws under right; eye reuse itself is off on the Switch (only the probe
+tool calls eye_reuse_set(1)).
+
+0.5.1v (to be uploaded):
+- Draw kinds (draw_cat, CAT_): UI and text (lighting off, every enabled texture from main memory
+  or none), layer passes (a texture that is a render target, a snapshot of one or a large screen
+  picture), other (models, HD textures). Counted per picture in the receipt ("draw kinds")
+- The check's binary search is replaced by a grid: the picture as recorded 6 times, then a wait
+  before every draw of a set (UI and text; UI, text and layer passes; every draw) in 5 strengths
+  (full with caches cleared, full, Primitives, Fragments with image cache cleared, cache clears with
+  no wait), each until it differs or 6 replays. Plus samples of the first 3 UI draws
+- The fix (chk_choose, g_fix_set, g_fix_w): the lightest wait that held for the smallest set is put
+  before those draws live (Shared only, dk_draw phase C), added to any fix already on. Checks go on
+  every 15 s (at most 12) and stop after 2 in a row match with the fix on. Receipt lines "fix:"
+
 ## Next step
 
-Alec's 0.5.1u session: Texture bindings Shared, GPU test off, play the main menu and gameplay for a
-few minutes so the checks run. Read the "check" lines: the draw that needs a wait, what it reads and
-the steps before it, and which light wait is enough. Fix that wait in dk_draw (the lightest one the
-check found enough), then make Shared the default and strip the testing code (startup self-tests,
-hitch lines, layout dumps, the GPU test row's Shared tests 7 to 15, the hazard checker, the draw
-probe and its shader job, the overwrite guard, the command chunk guard, the comparison check, the
-probe uniform at g_ubo+0x1200) but keep Draw state Check and the waits from 0.5.1l and 0.5.1n.
-If every check says "nothing to find in this picture" or "reference ... came out different", the
-check lines say which, and that is the lead for the next build.
+Alec's 0.5.1v session (Shared, GPU test off, title, file select and gameplay). Read the "check: a wait
+before" grid lines, the "fix:" lines and the speed after the fix went on, and whether Alec still sees
+UI or text flicker. If the fix holds and the speed is fine, make it permanent in dk_draw (no check
+needed), Shared the default, and strip the testing code (startup self-tests, hitch lines, layout
+dumps, GPU test row Shared tests 7 to 15, the hazard checker, the draw probe and its shader job, the
+overwrite guard, the command chunk guard, the comparison check, the probe uniform at g_ubo+0x1200)
+but keep Draw state Check and the waits from 0.5.1l and 0.5.1n.
 
 ## Touch menus: what other ports do (researched Dec 2026)
 
