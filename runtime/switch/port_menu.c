@@ -526,6 +526,17 @@ void port_menu_layout(Rect* t, Rect* b) {
     }
 }
 
+// ---- 0.5.1x: test label -------------------------------------------------------------------------------
+static u32 g_lbl_px[LBL_W * LBL_H];
+const u32* port_menu_label(const char* t, unsigned key) {
+    static unsigned last;
+    if (key == last) return 0;
+    last = key;
+    for (int i = 0; i < LBL_W * LBL_H; i++) g_lbl_px[i] = RGBA(0, 0, 0);
+    text_to(g_lbl_px, LBL_W, LBL_H, 4, 4, t, RGBA(255, 255, 255));
+    return g_lbl_px;
+}
+
 // ---- frame counter -------------------------------------------------------------------------------------
 static u32 g_fps_px[FPS_W * FPS_H];
 const u32* port_menu_fps(int fps10) {

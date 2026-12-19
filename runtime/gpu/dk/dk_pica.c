@@ -157,6 +157,17 @@ static void rot_picture(u64 gap);   // the rotation of fixes (after the check)
 // uniform block, a guess)
 static int g_first_ui;    // fix 2: a Primitives wait before a UI or text draw that follows another kind
 static int g_fresh_ubo;   // fix 3: each draw's (and VRAM job's) uniform values in fresh ring memory, no waits
+// 0.5.1x: "Dekopon rules" under Shared, the order Dekopon's deko3d renderer gives its work
+// (github.com/PalindromicBreadLoaf/Dekopon, dk_rasterizer.cpp and dk_texture_runtime.cpp, read Dec 2026;
+// information only, no code taken): a Primitives wait before a copy when draws may still be running,
+// a 3D no-op command after each copy, the descriptor caches refreshed whenever new descriptors were
+// written, and a Fragments wait before a draw that samples its own render target. These come on top
+// of the waits already here (0.5.1l, 0.5.1n, 0.5.1u). Theory: one of them is what our Shared lacks.
+static int g_dk_rules;
+static int g_render_pending;   // a draw recorded since the last Full or Primitives wait
+static unsigned g_dkr_prim, g_dkr_nop, g_dkr_desc, g_dkr_fb;   // per report
+static void xfer_pre(void);
+static void xfer_post(void);
 static int g_prev_cat;
 static int g_rot_state;   // 0 not started, 1 running, 2 done
 static int g_chk_req;     // the rotation asks for a check at the next top-screen picture
@@ -580,6 +591,20 @@ static void gpu_barrier(void) {
     g_cap_pre |= CAP_PRE_BARRIER;
     g_clean = 1;
 }
+// 0.5.1x: Dekopon rules around a copy (see g_dk_rules). Before: draws still running finish first.
+// After: one 3D no-op command, as Dekopon's TransferEnd does (its code gives no reason).
+static void xfer_pre(void) {
+    if (!g_dk_rules || !g_desc_shared || !g_render_pending) return;
+    dkCmdBufBarrier(g_cmd, DkBarrier_Primitives, 0);
+    g_cap_pre |= CAP_PRE_BARRIER;
+    g_dkr_prim++;
+}
+static void xfer_post(void) {
+    if (!g_dk_rules || !g_desc_shared) return;
+    static const u32 nop3d = 0x80000040;   // the 3D engine's NoOperation, inline
+    dkCmdBufReplayCmds(g_cmd, &nop3d, 1);
+    g_dkr_nop++;
+}
 void dkr_set_sync_mode(int m) {
     static const char* names[3] = {"Safe", "Fewer waits", "Lean"};
     if (m < 0 || m > 2) m = 0;
@@ -759,6 +784,7 @@ static void kernel_ex(int k, const u32 q[16], u32 n, const DkImage* src, const D
         u32 s0 = desc_img_put(&idk[0]);
         u32 s1 = desc_img_put(&idk[1]);
         g_desc_written += 2;
+        if (g_dk_rules) { g_desc_inval = 1; g_dkr_desc++; }   // 0.5.1x
         if (g_desc_inval) {
             dkCmdBufBarrier(g_cmd, DkBarrier_None, DkInvalidateFlags_Descriptors);
             g_desc_inval = 0;
@@ -834,7 +860,9 @@ static void vram_upload(u32 a, u32 n) {
             co->target = a;
             co->n = chunk;
         }
+        xfer_pre();   // 0.5.1x
         dkCmdBufCopyBuffer(g_cmd, g_dyn_gpu + off, g_vram_gpu + (a - VRAM_BASE), chunk);
+        xfer_post();
         cap_end(co);
         GPU_WORK();
         a += chunk;
@@ -956,7 +984,9 @@ static int pic_defer(const u32* d, const Surf* is) {
         ts_mark(TS_V_WAIT);
         gpu_barrier();   // the first picture's kernel has finished
         ts_mark(TS_V_PIC);
+        xfer_pre();   // 0.5.1x
         dkCmdBufCopyBuffer(g_cmd, g_pic_gpu + (u32)(same - g_pic) * PIC_WORDS * 4, g_pic_gpu + i * PIC_WORDS * 4, 240 * oh * 4);
+        xfer_post();
         GPU_WORK();
         gpu_barrier();
         g_pic_copied++;
@@ -1013,7 +1043,9 @@ static void surf_upload(Surf* s) {
         co->h = (u16)s->h;
     }
     hz_access(&s->img, 1, HZ_COPY, 0, 0, 0);   // 0.5.1o
+    xfer_pre();   // 0.5.1x
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &v, &r, 0);
+    xfer_post();
     cap_end(co);
     GPU_WORK();
     g_tex_written |= 2;   // 0.5.1u: written by the copy engine: the wait before the next draw stays full
@@ -1039,7 +1071,9 @@ static void surf_readback(Surf* s) {
         co->h = (u16)s->h;
     }
     hz_access(&s->img, 0, HZ_COPY, 0, 0, 0);   // 0.5.1o
+    xfer_pre();   // 0.5.1x
     dkCmdBufCopyImageToBuffer(g_cmd, &v, &r, &cb, 0);
+    xfer_post();
     cap_end(co);
     GPU_WORK();
     flush(1);
@@ -1560,6 +1594,7 @@ static void hz_new_stretch(void) {
 static void hz_barrier(DkCmdBuf c, DkBarrier m, uint32_t inv) {
     if (c == g_cmd && g_probe_on) probe_event(PEV_BARRIER, (u16)m, 0, inv);
     if (c == g_cmd && m != DkBarrier_None) hz_new_stretch();
+    if (c == g_cmd && (m == DkBarrier_Full || m == DkBarrier_Primitives)) g_render_pending = 0;   // 0.5.1x
     if (c == g_cmd && (unsigned)m < 5) {   // 0.5.1u: counted per picture, and per comparison-check entry
         g_bar_n[m]++;
         if (g_chk_rec && g_chk_n && g_chk_ent[g_chk_n - 1].bars[m] < 255) g_chk_ent[g_chk_n - 1].bars[m]++;
@@ -1678,6 +1713,9 @@ void dkr_hz_report(void) {
         msr_receipt("  late pictures (0.5.1w): %u top-screen pictures, %u came a frame or more late (over 20 ms after the one before), %u two or more (over 36 ms)",
                     g_gap_n, g_gap_late, g_gap_late2);
         g_gap_n = g_gap_late = g_gap_late2 = 0;
+        msr_receipt("  Dekopon rules (0.5.1x): %s; per picture: %.1f Primitives waits before a copy, %.1f 3D no-ops after one, %.1f descriptor refreshes, %.1f waits before a draw that samples its own target",
+                    g_dk_rules && g_desc_shared ? "on" : "off", g_dkr_prim / pics, g_dkr_nop / pics, g_dkr_desc / pics, g_dkr_fb / pics);
+        g_dkr_prim = g_dkr_nop = g_dkr_desc = g_dkr_fb = 0;
         memset(g_cat_n, 0, sizeof g_cat_n);
         g_fix_waits = 0;
         memset(g_bar_n, 0, sizeof g_bar_n);
@@ -2342,7 +2380,9 @@ static DkImage* tex_get(u32 paddr, u32 fmt, u32 w, u32 h) {
         co->n = fmt;
     }
     hz_access(&hit->img, 1, HZ_COPY, 0, 0, 0);   // 0.5.1o
+    xfer_pre();   // 0.5.1x
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &iv, &r, 0);
+    xfer_post();
     cap_end(co);
     GPU_WORK();
     g_tex_written |= 2;   // 0.5.1u: written by the copy engine: the wait before the next draw stays full
@@ -2363,7 +2403,9 @@ static void lut_update(void) {
     wait_before_overwrite();   // 0.5.1l: the light tables are one image, written over each change
     CapOp* co = cap_begin(CAP_LUT_UPLOAD);
     hz_access(&g_lut_img, 1, HZ_COPY, 0, 0, 0);   // 0.5.1o
+    xfer_pre();   // 0.5.1x
     dkCmdBufCopyBufferToImage(g_cmd, &cb, &iv, &r, 0);
+    xfer_post();
     cap_end(co);
     GPU_WORK();
     g_tex_written |= 2;   // 0.5.1u: written by the copy engine: the wait before the next draw stays full
@@ -3300,6 +3342,7 @@ static int dk_draw(int indexed) {
         }
         for (int u = 0; u < 4; u++) islot[u] = desc_img_put(&idesc[u]);
         g_desc_written += 4;
+        if (g_dk_rules) { g_desc_inval = 1; g_dkr_desc++; }   // 0.5.1x: new descriptors, the caches refreshed before the draw
     }
 
     PH(2);
@@ -3378,6 +3421,15 @@ static int dk_draw(int indexed) {
         }
         cap_end(cc);
         g_state_valid = 0;   // the clear bound its own scissor and color mask
+    }
+    if (shared && g_dk_rules) {   // 0.5.1x: a draw that samples its own render target waits for the pixels drawn so far
+        for (int u = 0; u < 3; u++)
+            if (tex[u] == &cs->img && ((r[0x80] >> u) & 1)) {
+                dkCmdBufBarrier(g_cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
+                g_cap_pre |= CAP_PRE_BARRIER;
+                g_dkr_fb++;
+                break;
+            }
     }
     if (fast && !g_state_valid) { fast = 0; vals_same = 0; }   // the target bound again or cleared: everything bound again
     DkBufExtents sb[2] = {{g_program_addr, (4096 + 128) * 4}, {g_dyn_gpu + voff, (vbytes + 3) & ~3u}};
@@ -3646,7 +3698,8 @@ static int dk_draw(int indexed) {
         dkCmdBufBindIdxBuffer(g_cmd, DkIdxFormat_Uint16, g_dyn_gpu + ioff);
         dkCmdBufDrawIndexed(g_cmd, prim, n, 1, 0, 0, 0);
         GPU_WORK();
-    } else { dkCmdBufDraw(g_cmd, prim, n, 1, 0, 0); GPU_WORK(); }
+        g_render_pending = 1;   // 0.5.1x
+    } else { dkCmdBufDraw(g_cmd, prim, n, 1, 0, 0); GPU_WORK(); g_render_pending = 1; }
     cap_end(co);
     g_state_valid = 1;   // what this list has bound is now known (state uploads: on change)
     if (r[0x113] && ((r[0x107] >> 8) & 0xF)) cs->gpu_dirty = 1;
@@ -4004,7 +4057,9 @@ static int dk_gx(int op, const u32* d) {
                 co->target = dst;
                 co->n = n;
             }
+            xfer_pre();   // 0.5.1x
             dkCmdBufCopyBuffer(g_cmd, g_vram_gpu + (src - VRAM_BASE), g_vram_gpu + (dst - VRAM_BASE), n);
+            xfer_post();
             cap_end(co);
             GPU_WORK();
             gpu_barrier();
@@ -5484,6 +5539,10 @@ static void chk_plan_cat(int set, int w) {
     for (u32 i = 0; i + 1 < g_chk_n; i++) g_chk_plan[i] = g_chk_ent[i].draw >= 0 && (g_chk_ent[i].cat & set) ? (u8)w : CW_NONE;
 }
 static void chk_fix_text(char* out, size_t n) {
+    // 0.5.1x: run028's lines said "none" during fix 2 and fix 3 turns (only the 0.5.1v fix was named)
+    if (g_dk_rules && g_desc_shared) { snprintf(out, n, "Dekopon rules"); return; }
+    if (g_first_ui && g_desc_shared) { snprintf(out, n, "fix 2"); return; }
+    if (g_fresh_ubo && g_desc_shared) { snprintf(out, n, "fix 3"); return; }
     if (!g_fix_set) { snprintf(out, n, "none"); return; }
     snprintf(out, n, "%s before %s", k_cw_live[g_fix_w],
              g_fix_set == CAT_UI ? "UI and text draws" : g_fix_set == (CAT_UI | CAT_LAYER) ? "UI, text and layer-pass draws" : "every draw");
@@ -5504,8 +5563,127 @@ static void chk_choose(int set, int w) {
     chk_fix_text(t, sizeof t);
     msr_receipt("fix: from now on, %s (Shared only, until the game is closed)", t);
 }
+// 0.5.1x: pictures of what differs. At the first replay that differs from the reference, the blocks
+// that differ are listed; the render targets over them are saved as PNGs and every other block (VRAM,
+// screen pictures and the rest) as raw bytes; the same again once the reference has been replayed at
+// the end of the check. Files in the run folder: checkN_wrong_target_ADDR.png, checkN_right_...,
+// checkN_wrong_blocks.bin, checkN_right_blocks.bin. The first CHK_SAVE_CHECKS differing checks only.
+#define CHK_SAVE_CHECKS 3
+#define CHK_SAVE_BLKS 48
+#define CHK_SAVE_SURFS 4
+int msr_write_png(const char* path, const u8* rgb, u32 w, u32 h);
+static u32 g_chk_sv_blk[CHK_SAVE_BLKS];
+static int g_chk_sv_nblk, g_chk_sv_surf[CHK_SAVE_SURFS], g_chk_sv_nsurf, g_chk_saved;
+static int chk_region_of(u32 b) {
+    int r = 0;
+    while (r + 1 < g_chk_nreg && b >= g_chk_reg[r + 1].first_blk) r++;
+    return r;
+}
+// Which blocks differ now (cur against ref), and which colour render targets lie over them.
+static void chk_save_list(void) {
+    g_chk_sv_nblk = g_chk_sv_nsurf = 0;
+    for (u32 b = 0; b < g_chk_nblk; b++) {
+        if (g_chk_cur[b] == g_chk_ref[b]) continue;
+        int r = chk_region_of(b);
+        u32 off = (b - g_chk_reg[r].first_blk) * CHK_BLK;
+        int on_surf = 0;
+        for (int k = 0; k < MAX_SURF; k++) {
+            Surf* s = &g_surf[k];
+            if (!s->used || s->depth) continue;
+            HzImg* h = hz_find(&s->img, 0);
+            if (!h || h->mem != g_chk_reg[r].mem || !(h->off < off + CHK_BLK && off < h->off + h->size)) continue;
+            on_surf = 1;
+            int dup = 0;
+            for (int j = 0; j < g_chk_sv_nsurf; j++) if (g_chk_sv_surf[j] == k) dup = 1;
+            if (!dup && g_chk_sv_nsurf < CHK_SAVE_SURFS) g_chk_sv_surf[g_chk_sv_nsurf++] = k;
+        }
+        if (!on_surf && g_chk_sv_nblk < CHK_SAVE_BLKS) g_chk_sv_blk[g_chk_sv_nblk++] = b;
+    }
+}
+// The listed targets and blocks as they are in live memory now, tagged "wrong" or "right".
+static void chk_save_now(const char* tag) {
+    u8* stage = (u8*)dkMemBlockGetCpuAddr(g_chk_stage);
+    DkGpuAddr sg = dkMemBlockGetGpuAddr(g_chk_stage);
+    char path[256];
+    for (int j = 0; j < g_chk_sv_nsurf; j++) {
+        Surf* s = &g_surf[g_chk_sv_surf[j]];
+        u32 w = s->scaled ? s->sw : s->w, h = s->scaled ? s->sh : s->h;
+        if ((u64)w * h * 4 > CHK_STAGE) continue;
+        DkImageView v;
+        dkImageViewDefaults(&v, &s->img);
+        DkImageRect rc = {0, 0, 0, w, h, 1};
+        DkCopyBuf cb = {sg, 0, 0};
+        dkCmdBufCopyImageToBuffer(g_chk_cmd, &v, &rc, &cb, 0);
+        dkCmdBufBarrier(g_chk_cmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        chk_run_list(dkCmdBufFinishList(g_chk_cmd), 1);
+        armDCacheFlush(stage, w * h * 4);
+        u8* rgb = (u8*)malloc(w * h * 3);
+        if (!rgb) continue;
+        for (u32 i = 0; i < w * h; i++) { rgb[i * 3] = stage[i * 4]; rgb[i * 3 + 1] = stage[i * 4 + 1]; rgb[i * 3 + 2] = stage[i * 4 + 2]; }
+        snprintf(path, sizeof path, "%s/check%d_%s_target_%08X.png", g_cap_dir, g_chk_runs + 1, tag, s->addr);
+        msr_write_png(path, rgb, w, h);
+        free(rgb);
+    }
+    if (g_chk_sv_nblk) {
+        for (int j = 0; j < g_chk_sv_nblk; j++) {
+            u32 b = g_chk_sv_blk[j];
+            int r = chk_region_of(b);
+            u32 off = (b - g_chk_reg[r].first_blk) * CHK_BLK;
+            u32 n = g_chk_reg[r].size - off < CHK_BLK ? g_chk_reg[r].size - off : CHK_BLK;
+            dkCmdBufCopyBuffer(g_chk_cmd, dkMemBlockGetGpuAddr(g_chk_reg[r].mem) + off, sg + (u64)j * CHK_BLK, n);
+        }
+        dkCmdBufBarrier(g_chk_cmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        chk_run_list(dkCmdBufFinishList(g_chk_cmd), 1);
+        armDCacheFlush(stage, (u32)g_chk_sv_nblk * CHK_BLK);
+        // "ALBWBLK1", the count, then per block: region number, offset in it, bytes, 0; then the blocks
+        snprintf(path, sizeof path, "%s/check%d_%s_blocks.bin", g_cap_dir, g_chk_runs + 1, tag);
+        FILE* f = fopen(path, "wb");
+        if (f) {
+            u32 cnt = (u32)g_chk_sv_nblk;
+            fwrite("ALBWBLK1", 1, 8, f);
+            fwrite(&cnt, 4, 1, f);
+            for (int j = 0; j < g_chk_sv_nblk; j++) {
+                u32 b = g_chk_sv_blk[j];
+                int r = chk_region_of(b);
+                u32 e[4] = {(u32)r, (b - g_chk_reg[r].first_blk) * CHK_BLK, CHK_BLK, 0};
+                fwrite(e, 4, 4, f);
+            }
+            fwrite(stage, 1, (size_t)g_chk_sv_nblk * CHK_BLK, f);
+            fclose(f);
+        }
+    }
+}
+// The receipt line naming what was saved, and the colour targets that cover each VRAM block.
+static void chk_save_note(void) {
+    char t[900];
+    int p = snprintf(t, sizeof t, "check: pictures of the difference saved (check%d_wrong_* and check%d_right_*):", g_chk_runs + 1, g_chk_runs + 1);
+    for (int j = 0; j < g_chk_sv_nsurf && p < (int)sizeof t - 96; j++) {
+        Surf* s = &g_surf[g_chk_sv_surf[j]];
+        p += snprintf(t + p, sizeof t - p, " target %08X %ux%u%s format %u;", s->addr, s->w, s->h, s->scaled ? " (scaled)" : "", s->fmt);
+    }
+    if (g_chk_sv_nblk) p += snprintf(t + p, sizeof t - p, " %d raw blocks:", g_chk_sv_nblk);
+    for (int j = 0; j < g_chk_sv_nblk && p < (int)sizeof t - 96; j++) {
+        u32 b = g_chk_sv_blk[j];
+        int r = chk_region_of(b);
+        u32 off = (b - g_chk_reg[r].first_blk) * CHK_BLK;
+        p += snprintf(t + p, sizeof t - p, " %s %08X", g_chk_reg[r].name, off);
+        if (g_chk_reg[r].mem == g_vram) {   // a colour target stored at this guest address
+            u32 ga = VRAM_BASE + off;
+            for (int k = 0; k < MAX_SURF; k++) {
+                Surf* s = &g_surf[k];
+                if (s->used && !s->depth && s->addr < ga + CHK_BLK && ga < s->addr + s->bytes) {
+                    p += snprintf(t + p, sizeof t - p, " (target %08X %ux%u format %u)", s->addr, s->w, s->h, s->fmt);
+                    break;
+                }
+            }
+        }
+        p += snprintf(t + p, sizeof t - p, ";");
+    }
+    msr_receipt("%s", t);
+}
 static void chk_run(void) {
     u64 t0 = armGetSystemTick();
+    int save_right = 0;   // 0.5.1x
     unsigned r0 = g_chk_replays;
     u32 D = g_chk_draws, E = g_chk_n - 1, fd = 0;
     char names[640];
@@ -5540,6 +5718,11 @@ static void chk_run(void) {
                 first = (u32)run + 1;
                 chk_diff_names(names, sizeof names);
                 for (u32 b = 0; b < g_chk_nblk; b++) if (g_chk_cur[b] != g_chk_ref[b]) g_chk_watch[b] = 1;
+                if (g_chk_saved < CHK_SAVE_CHECKS) {   // 0.5.1x: what the wrong picture looks like
+                    chk_save_list();
+                    chk_save_now("wrong");
+                    save_right = 1;
+                }
             }
         }
         char fixtxt[160];
@@ -5596,6 +5779,11 @@ done:
     // what the game goes on with: the reference picture
     chk_plan(0, 0, 0, CW_REF);
     chk_replay(g_chk_plan, 0, 0);
+    if (save_right) {   // 0.5.1x: the same places in the reference picture
+        chk_save_now("right");
+        chk_save_note();
+        g_chk_saved++;
+    }
     mutexUnlock(g_qlock);
     msr_receipt("check %d: done in %.0f ms, %u replays", g_chk_runs + 1, armTicksToNs(armGetSystemTick() - t0) / 1e6, g_chk_replays - r0);
 }
@@ -5669,39 +5857,57 @@ static int draw_cat(DkImage* const tex[3], u32 on, int lit) {
     return CAT_OTHER;
 }
 
-// ---- 0.5.1w: the rotation ---------------------------------------------------------------------------
-// From 20 s after the first picture, 20 s turns in a row: Per draw, Shared with fix 2 (a Primitives
-// wait before a UI or text draw that follows another kind), Shared with fix 3 (each draw's values in
-// memory of its own). 3 rounds. In each Shared turn the comparison check replays one picture against
-// the full-wait reference. The first 2 s of a turn are not counted. Then the one kept for the rest of
-// the session: a fix that matched in every check it got and came late no more often than Per draw,
-// the one with the fewest late pictures; otherwise Per draw.
+// ---- 0.5.1w/0.5.1x: the rotation -----------------------------------------------------------------
+// From 20 s after the first picture, 20 s turns in a row: Per draw, then Shared with Dekopon rules
+// (0.5.1x, see g_dk_rules; 0.5.1w's fixes 2 and 3 both flickered in run028 and are no longer tried).
+// 4 rounds. In each Shared turn the comparison check replays one picture twice against the full-wait
+// reference. The first 2 s of a turn are not counted. The setup running is shown on the screen
+// (dkr_rot_label). Then the one kept for the rest of the session: Dekopon rules if it matched in
+// every check it got and came late no more often than Per draw; otherwise Per draw.
 #define ROT_TURN_NS 20000000000ull
 #define ROT_SETTLE_NS 2000000000ull
-#define ROT_ROUNDS 3
-static const char* const k_rot_name[3] = {"Per draw", "Shared with fix 2 (a Primitives wait before the first UI or text draw after other draws)",
-                                          "Shared with fix 3 (each draw's values in memory of its own, no waits)"};
+#define ROT_ROUNDS 4
+#define ROT_MODES 2
+static const char* const k_rot_name[ROT_MODES] = {"Per draw", "Shared with Dekopon rules"};
+static const char* const k_rot_short[ROT_MODES] = {"Per draw", "Dekopon rules"};
 static int g_rot_mode, g_rot_turns, g_rot_checked;
-static u64 g_rot_first_ns, g_rot_t0;
-static unsigned g_rot_pics, g_rot_late, g_rot_late2;               // this turn
-static unsigned g_rot_tp[3], g_rot_tl[3], g_rot_tl2[3];            // all turns of each
-static int g_rot_held[3], g_rot_failed[3];
+static u64 g_rot_first_ns, g_rot_t0, g_rot_done_ns;
+static unsigned g_rot_pics, g_rot_late, g_rot_late2;                              // this turn
+static unsigned g_rot_tp[ROT_MODES], g_rot_tl[ROT_MODES], g_rot_tl2[ROT_MODES];   // all turns of each
+static int g_rot_held[ROT_MODES], g_rot_failed[ROT_MODES];
+static volatile unsigned g_rot_label_ver;   // moves whenever the label on the screen changes
 static void rot_apply(int m) {
     g_rot_mode = m;
     g_desc_shared = m != 0;
-    g_first_ui = m == 1;
-    g_fresh_ubo = m == 2;
+    g_dk_rules = m == 1;
+    g_first_ui = 0;
+    g_fresh_ubo = 0;
     g_x.valid = 0;
     g_desc_bound = 0;
     g_prev_cat = 0;
     g_rot_t0 = armTicksToNs(armGetSystemTick());
     g_rot_pics = g_rot_late = g_rot_late2 = 0;
     g_rot_checked = 0;
+    g_rot_label_ver++;
 }
 static void rot_check_result(int hits) {
     if (g_rot_mode == 0) return;
     if (hits) g_rot_failed[g_rot_mode]++;
     else g_rot_held[g_rot_mode]++;
+}
+// 0.5.1x: the label main_nx.c shows on the screen while the rotation runs, and for 10 s after it
+// ends: the turn and the setup in use. Returns 0 when there is none, else a number that changes
+// with the text.
+unsigned dkr_rot_label(char* out, size_t n) {
+    if (g_rot_state == 1) {
+        snprintf(out, n, "Turn %d of %d: %s", g_rot_turns + 1, ROT_MODES * ROT_ROUNDS, k_rot_short[g_rot_mode]);
+        return g_rot_label_ver * 2 + 1;
+    }
+    if (g_rot_state == 2 && armTicksToNs(armGetSystemTick()) - g_rot_done_ns < 10000000000ull) {
+        snprintf(out, n, "Kept: %s", k_rot_short[g_rot_mode]);
+        return g_rot_label_ver * 2 + 2;
+    }
+    return 0;
 }
 static void rot_picture(u64 gap) {
     u64 now = armTicksToNs(armGetSystemTick());
@@ -5711,8 +5917,8 @@ static void rot_picture(u64 gap) {
         if (!g_rot_first_ns) { g_rot_first_ns = now; return; }
         if (now - g_rot_first_ns < 20000000000ull) return;
         g_rot_state = 1;
-        msr_receipt("rotation: started: 20 s turns of %s, %s, and %s, %d rounds; the first 2 s of each turn are not counted",
-                    k_rot_name[0], k_rot_name[1], k_rot_name[2], ROT_ROUNDS);
+        msr_receipt("rotation: started: 20 s turns of %s and %s, %d rounds; the first 2 s of each turn are not counted; the setup in use is shown on the screen",
+                    k_rot_name[0], k_rot_name[1], ROT_ROUNDS);
         rot_apply(0);
         return;
     }
@@ -5732,23 +5938,24 @@ static void rot_picture(u64 gap) {
     msr_receipt("rotation: turn %d, %s: %u pictures counted, %u a frame or more late, %u two or more late; checks so far: %d matched, %d differed",
                 g_rot_turns + 1, k_rot_name[m], g_rot_pics, g_rot_late, g_rot_late2, g_rot_held[m], g_rot_failed[m]);
     g_rot_turns++;
-    if (g_rot_turns < 3 * ROT_ROUNDS) { rot_apply((m + 1) % 3); g_gap_skip = 1; return; }
+    if (g_rot_turns < ROT_MODES * ROT_ROUNDS) { rot_apply((m + 1) % ROT_MODES); g_gap_skip = 1; return; }
     // the choice
-    double rate[3];
-    for (int k = 0; k < 3; k++) {
+    double rate[ROT_MODES];
+    for (int k = 0; k < ROT_MODES; k++) {
         rate[k] = g_rot_tp[k] ? (double)g_rot_tl[k] / g_rot_tp[k] : 1.0;
         msr_receipt("rotation: %s in all: %u pictures, %.1f%% a frame or more late, %.1f%% two or more; checks: %d matched, %d differed",
                     k_rot_name[k], g_rot_tp[k], 100.0 * rate[k], g_rot_tp[k] ? 100.0 * g_rot_tl2[k] / g_rot_tp[k] : 0.0, g_rot_held[k], g_rot_failed[k]);
     }
     int pick = 0;
-    for (int k = 1; k < 3; k++) {
+    for (int k = 1; k < ROT_MODES; k++) {
         int ok = !g_rot_failed[k] && g_rot_held[k] > 0 && rate[k] <= rate[0];
         if (!ok) continue;
         if (pick == 0 || rate[k] < rate[pick]) pick = k;
     }
     rot_apply(pick);
     g_rot_state = 2;
+    g_rot_done_ns = now;
     g_gap_skip = 1;
     msr_receipt("rotation: done; kept for the rest of the session: %s%s", k_rot_name[pick],
-                pick ? "" : g_chk_off ? " (the check could not run this session, so no fix was confirmed)" : " (no fix matched in every check with no more late pictures than Per draw)");
+                pick ? "" : g_chk_off ? " (the check could not run this session, so nothing was confirmed)" : " (Dekopon rules did not match in every check with no more late pictures than Per draw)");
 }

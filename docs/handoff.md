@@ -313,13 +313,54 @@ own timer mark), and ts_collect waits for marks in order.
   often than Per draw (fewest late wins); otherwise Per draw. The port menu's Texture bindings is
   ignored while the rotation runs. The 0.5.1v fix (g_fix_set) is never turned on now
 
+run027 (0.5.1v again, CPU 1020 MHz): the 0.5.1v fix came on at 68 s; late frames 55 to 89 per 5 s in
+busy scenes. The CPU clock read 1683 MHz in run023 and run024, 1224 in run025, run026 and run028, 1020
+in run027, with the port menu at Stock every time: something outside the port sets it. At 1020 MHz the
+graphics thread needs 15 to 16 ms per picture in 300-draw scenes. Check the clocks before comparing runs.
+
+run028 (0.5.1w): Per draw 6.6% late pictures, fix 2 0.5%, fix 3 0.1%; all 12 checks of the two fixes
+differed. Alec: the smoothest turns flickered as badly as ever. Both fixes failed. In a busy Per draw turn
+"GPU time: draws" read 4249 ms of 5 s (the GPU full). Ruled out since: the shared uniform block (fix 3)
+and vertex and index data (dk_draw copies them into fresh ring memory every draw; the vertex program
+copy too, when it changes). Alec cannot tell which turn he is watching unless the screen says so.
+
+Dekopon (github.com/PalindromicBreadLoaf/Dekopon, open source, Azahar based, its own deko3d renderer;
+Spectra, a closed 3DS player for Switch, says it is built on it) runs draws with no waits between them
+and orders copies like this (dk_rasterizer.cpp, dk_texture_runtime.cpp): a Primitives wait before a
+copy when draws are pending (TransferBegin), a 3D NoOperation command (0x80000040) after each copy
+(TransferEnd, no comment saying why), a Full wait before the next draw after a copy, the descriptor
+caches refreshed in the wait whenever new descriptors were written, a Fragments wait with the image
+cache refreshed when the render target changes or a draw samples its bound target.
+
+0.5.1x (to be uploaded):
+- g_dk_rules under Shared ("Dekopon rules"): xfer_pre (Primitives wait when g_render_pending) and
+  xfer_post (the 3D no-op) around the in-game copies (vram_upload, the screen picture copy, surf_upload,
+  surf_readback, the texture and light table uploads, VRAM DMA); g_desc_inval set whenever a draw or a
+  VRAM job writes new shared descriptors; a Fragments wait before a draw whose texture is its own render
+  target. On top of the existing waits. Receipt line "Dekopon rules (0.5.1x)" with per-picture counts
+- The rotation now: Per draw and Shared with Dekopon rules, 4 rounds of 20 s turns, two checks in each
+  Shared turn. Kept: Dekopon rules if no check differed, at least one matched, and late pictures no
+  more often than Per draw; else Per draw. Fixes 2 and 3 are no longer tried (code still there)
+- On-screen label, top left (dkr_rot_label, port_menu_label): "Turn N of 8: Per draw" or "Dekopon
+  rules", then "Kept: ..." for 10 s
+- Check lines name the setup ("fix on: Dekopon rules") instead of the stale "none"
+- Pictures of the difference: at the first differing replay of a check (first 3 such checks), the
+  colour render targets over the differing blocks go to checkN_wrong_target_ADDR.png and every other
+  differing block (up to 48) to checkN_wrong_blocks.bin ("ALBWBLK1", count, then per block region,
+  offset, bytes, 0, then the bytes); the same after the closing reference replay as checkN_right_*.
+  Receipt line "check: pictures of the difference saved" names the targets (address, size, PICA format)
+  and, for VRAM blocks, the colour target stored there. PNGs are the GPU images as stored (portrait,
+  rows as the renderer keeps them): rotate when viewing. Regions by number: 0 render targets and
+  textures, 1 copy snapshots, 2 VRAM, 3 screen pictures, 4 scaled screen pictures, 5 readback, 6
+  uniforms (when all exist)
+
 ## Next step
 
-Read the "rotation:" lines and Alec's account of which turns flickered and which stuttered. If fix 3
-held and plays as well as Per draw, make it permanent under Shared (and consider Shared by default),
-remove the rotation and the testing code listed below. If only fix 2 held, compare its late pictures
-with Per draw. If neither, Per draw stays and the next lead is what the shared uniform block, texture
-handles or vertex buffers do between overlapping draws.
+Read the "rotation:" lines, the "Dekopon rules (0.5.1x)" counts and what Alec saw under each label. If
+Dekopon rules held in every check, Alec saw no flicker under it, and it plays at least as well as Per
+draw: make it the Shared default and work out which of its rules is needed (each can be turned off in
+turn). If it failed: look at the checkN_wrong and checkN_right pictures (wrong letters, missing pieces,
+or an older picture) before planning anything.
 
 Testing code to strip in the clean release: startup self-tests, hitch lines, layout dumps, GPU test row
 Shared tests 7 to 15, the hazard checker, the draw probe and its shader job, the overwrite guard, the

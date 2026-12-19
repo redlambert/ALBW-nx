@@ -2,6 +2,22 @@
 
 Newest first.
 
+## 2026-12-19: 0.5.1x, Dekopon rules against Per draw, and pictures of the difference (run027, run028)
+
+- run027 (0.5.1v again): the CPU read 1020 MHz (1683 in run023 and run024, 1224 in run025 and run026)
+  with the port menu at Stock each time; the 0.5.1v fix was on, so late frames rose in busy scenes
+- run028 (0.5.1w): Per draw 6.6% late pictures, fix 2 0.5%, fix 3 0.1%; every check of both fixes
+  differed (12 of 12) and Alec saw the flicker unchanged in the smooth turns, so both fixes failed.
+  The "fix on: none" in those lines was a stale label, now fixed. Fix 3 ruled out the shared uniform
+  block; reading dk_draw ruled out vertex and index data (fresh ring memory every draw)
+- Dekopon (open-source deko3d 3DS emulator, which Spectra builds on) read: Primitives wait before a
+  copy when draws are pending, a 3D no-op after each copy, Full wait before the next draw, descriptor
+  caches refreshed when new descriptors were written, Fragments wait on a render target change or a
+  draw sampling its own target
+- 0.5.1x: those rules under Shared (g_dk_rules), on top of our own waits; rotation of Per draw and
+  Dekopon rules, 4 rounds, the setup shown on the screen; the check saves PNGs of the render targets
+  and raw bytes of other blocks that differ, wrong and right, for the first 3 differing checks
+
 ## 2026-12-19: 0.5.1w, two cheap fixes against Per draw (run026)
 
 - run026 (0.5.1v): a Primitives wait before every UI and text draw ended the flicker (Alec saw none

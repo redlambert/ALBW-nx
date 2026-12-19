@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.5.1w"
+#define MSR_VERSION "0.5.1x"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -86,8 +86,8 @@ static void* game_main(void* arg) {
 static DkDevice g_dev;
 static DkQueue g_queue;
 static DkSwapchain g_swap;
-static DkMemBlock g_fb_mem, g_cmd_mem, g_tex_mem, g_up_mem, g_panel_mem, g_fps_mem;
-static DkImage g_fb[3], g_scr[2], g_panel_img, g_fps_img;
+static DkMemBlock g_fb_mem, g_cmd_mem, g_tex_mem, g_up_mem, g_panel_mem, g_fps_mem, g_lbl_mem;
+static DkImage g_fb[3], g_scr[2], g_panel_img, g_fps_img, g_lbl_img;
 static int g_swap_n;   // screen buffers in the swapchain now: 2, or 3 (port menu "Screen buffers")
 // single-screen HUD: its shaders, a uniform block, and the bottom screen's descriptors
 static DkMemBlock g_hud_code, g_hud_data;
@@ -203,6 +203,20 @@ static void display_init(void) {
         mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
         g_fps_mem = dkMemBlockCreate(&mm);
         dkImageInitialize(&g_fps_img, &pl, g_fps_mem, img_off);
+        // 0.5.1x: and the test label's
+        dkImageLayoutMakerDefaults(&lm, g_dev);
+        lm.flags = DkImageFlags_Usage2DEngine;
+        lm.format = DkImageFormat_RGBA8_Unorm;
+        lm.dimensions[0] = LBL_W;
+        lm.dimensions[1] = LBL_H;
+        dkImageLayoutInitialize(&pl, &lm);
+        psz = (u32)dkImageLayoutGetSize(&pl);
+        pal = dkImageLayoutGetAlignment(&pl);
+        img_off = (LBL_W * LBL_H * 4 + pal - 1) & ~(pal - 1);
+        dkMemBlockMakerDefaults(&mm, g_dev, (img_off + psz + 0xFFFF) & ~0xFFFFu);
+        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+        g_lbl_mem = dkMemBlockCreate(&mm);
+        dkImageInitialize(&g_lbl_img, &pl, g_lbl_mem, img_off);
     }
 
     {   // test15: the highlight's colour, an 8x8 image (CPU-filled, copied in once)
@@ -567,6 +581,25 @@ static void present(void) {
         }
         DkImageRect fs = {0, 0, 0, FPS_W, FPS_H, 1}, fd = {FB_W - 8 - FPS_W, 8, 0, FPS_W, FPS_H, 1};   // bottom right
         dkCmdBufBlitImage(g_cmd, &fv, &fs, &fbv, &fd, 0, 0);
+    }
+    {   // 0.5.1x: the test label (the rotation's turn and setup), top left, whatever the frame counter does
+        unsigned dkr_rot_label(char* out, size_t n);   // gpu/dk/dk_pica.c
+        char lt[64];
+        unsigned key = dkr_rot_label(lt, sizeof lt);
+        if (key) {
+            DkImageView lv;
+            dkImageViewDefaults(&lv, &g_lbl_img);
+            const u32* px = port_menu_label(lt, key);
+            if (px) {   // rows bottom to top, like the frame counter
+                u32* dst = (u32*)dkMemBlockGetCpuAddr(g_lbl_mem);
+                for (u32 y = 0; y < LBL_H; y++) memcpy(dst + y * LBL_W, px + (LBL_H - 1 - y) * LBL_W, LBL_W * 4);
+                DkCopyBuf src = {dkMemBlockGetGpuAddr(g_lbl_mem), 0, 0};
+                DkImageRect r = {0, 0, 0, LBL_W, LBL_H, 1};
+                dkCmdBufCopyBufferToImage(g_cmd, &src, &lv, &r, 0);
+            }
+            DkImageRect ls = {0, 0, 0, LBL_W, LBL_H, 1}, ld = {8, FB_H - 8 - LBL_H, 0, LBL_W, LBL_H, 1};   // top left
+            dkCmdBufBlitImage(g_cmd, &lv, &ls, &fbv, &ld, 0, 0);
+        }
     }
     if (g_menu_open) {
         DkImageView pv;
