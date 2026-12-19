@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-19 (0.5.1v).
+on 2026-12-19 (0.5.1w).
 
 ## What this is
 
@@ -289,15 +289,42 @@ tool calls eye_reuse_set(1)).
   before those draws live (Shared only, dk_draw phase C), added to any fix already on. Checks go on
   every 15 s (at most 12) and stop after 2 in a row match with the fix on. Receipt lines "fix:"
 
+run026 (0.5.1v): check 2 differed in 4 of 6 replays; before UI and text draws a full wait and a
+Primitives wait held, a Fragments wait and cache clears alone did not. The build put a Primitives wait
+before every UI and text draw (about 70 to 108 a picture) at 44 s; checks 3 and 4 matched. Alec: the
+flicker was gone but it played far worse than Per draw. The receipt's "pictures per second" average
+hid it; "game frames" shows 30 to 85 late frames per 5 s in many windows. Alec's rule from this: a
+fix that plays worse than Per draw is worse than no fix. Also found: "GPU time: draws 0 ms" from the
+first check on, because chk_latch cleared the commands recorded after the last submit (flush_body's
+own timer mark), and ts_collect waits for marks in order.
+
+0.5.1w (to be uploaded):
+- The timer mark is submitted before the clear at the end of a check
+- Receipt line "late pictures": gaps between top-screen pictures over 20 ms and over 36 ms
+- Fix 2 (g_first_ui): a Primitives wait only before a UI or text draw that follows another kind
+- Fix 3 (g_fresh_ubo): no waits; each draw's vertex, fragment and FSC uniform values are copied into
+  ring memory of their own (taken in phase B, since taking ring memory may submit the list) and bound
+  each draw; VRAM jobs' parameters likewise (kfresh). Theory: draws overlapping read the next draw's
+  values from the one g_ubo block. Not confirmed
+- The rotation (rot_picture, at the end of dk_pica.c): from 20 s, 20 s turns of Per draw, Shared with
+  fix 2, Shared with fix 3, 3 rounds, the first 2 s of each turn not counted, two checks in each Shared
+  turn (picture as recorded against the full-wait reference, 6 replays, no grid). Kept for the rest
+  of the session: a fix with no differing check, at least one matching, and late pictures no more
+  often than Per draw (fewest late wins); otherwise Per draw. The port menu's Texture bindings is
+  ignored while the rotation runs. The 0.5.1v fix (g_fix_set) is never turned on now
+
 ## Next step
 
-Alec's 0.5.1v session (Shared, GPU test off, title, file select and gameplay). Read the "check: a wait
-before" grid lines, the "fix:" lines and the speed after the fix went on, and whether Alec still sees
-UI or text flicker. If the fix holds and the speed is fine, make it permanent in dk_draw (no check
-needed), Shared the default, and strip the testing code (startup self-tests, hitch lines, layout
-dumps, GPU test row Shared tests 7 to 15, the hazard checker, the draw probe and its shader job, the
-overwrite guard, the command chunk guard, the comparison check, the probe uniform at g_ubo+0x1200)
-but keep Draw state Check and the waits from 0.5.1l and 0.5.1n.
+Read the "rotation:" lines and Alec's account of which turns flickered and which stuttered. If fix 3
+held and plays as well as Per draw, make it permanent under Shared (and consider Shared by default),
+remove the rotation and the testing code listed below. If only fix 2 held, compare its late pictures
+with Per draw. If neither, Per draw stays and the next lead is what the shared uniform block, texture
+handles or vertex buffers do between overlapping draws.
+
+Testing code to strip in the clean release: startup self-tests, hitch lines, layout dumps, GPU test row
+Shared tests 7 to 15, the hazard checker, the draw probe and its shader job, the overwrite guard, the
+command chunk guard, the comparison check and rotation, the probe uniform at g_ubo+0x1200. Keep Draw
+state Check and the waits from 0.5.1l and 0.5.1n.
 
 ## Touch menus: what other ports do (researched Dec 2026)
 

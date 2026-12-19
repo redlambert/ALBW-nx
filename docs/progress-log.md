@@ -2,6 +2,15 @@
 
 Newest first.
 
+## 2026-12-19: 0.5.1w, two cheap fixes against Per draw (run026)
+
+- run026 (0.5.1v): a Primitives wait before every UI and text draw ended the flicker (Alec saw none
+  after it went on) but played far worse than Per draw
+- 0.5.1w: the timer bug fixed, a late-pictures line, and a 3-round rotation of Per draw, Shared with a
+  wait only before the first UI draw after other draws, and Shared with each draw's uniform values
+  in memory of its own (no waits); it keeps a fix only if every check matched and it is no later than
+  Per draw, otherwise Per draw
+
 ## 2026-12-19: 0.5.1v, waits by draw kind and a fix the check chooses (run025)
 
 - run025 (0.5.1u): replays reproduce a difference in 3 of 5 pictures, but no small set of draws

@@ -148,6 +148,19 @@ static const u32 k_cw_inv[CW_KINDS] = {0, DkInvalidateFlags_Image | DkInvalidate
 static int g_fix_set, g_fix_w;
 static void chk_fix_text(char* out, size_t n);
 static unsigned g_fix_waits;   // per report
+// 0.5.1w: gaps between top-screen pictures (per report): all, over 20 ms (a frame late), over 36 ms
+static unsigned g_gap_n, g_gap_late, g_gap_late2, g_gap_skip;
+static void rot_picture(u64 gap);   // the rotation of fixes (after the check)
+// 0.5.1w: the two cheap fixes the rotation tries under Shared (run026: a Primitives wait before every
+// UI and text draw ended the flicker but stuttered worse than Per draw; a Fragments wait did not end
+// it, so the clash is likely before the pixel stage: the values each draw pushes into the one shared
+// uniform block, a guess)
+static int g_first_ui;    // fix 2: a Primitives wait before a UI or text draw that follows another kind
+static int g_fresh_ubo;   // fix 3: each draw's (and VRAM job's) uniform values in fresh ring memory, no waits
+static int g_prev_cat;
+static int g_rot_state;   // 0 not started, 1 running, 2 done
+static int g_chk_req;     // the rotation asks for a check at the next top-screen picture
+static void rot_check_result(int hits);
 // 0.5.1u: barriers per picture, by kind, for the receipt
 static unsigned g_bar_n[5], g_light_frag, g_light_full, g_rep_pics, g_rep_desc_img;
 
@@ -714,13 +727,16 @@ static void kernel_ex(int k, const u32 q[16], u32 n, const DkImage* src, const D
     // barrier: making room may submit the list, and the barrier belongs in the new one.
     int kshared = (src || dst) && g_desc_shared && g_desc_mem;
     if (kshared) desc_reserve(2);
+    // 0.5.1w fix 3: the job's parameters in ring memory of their own (compute reads them when it runs)
+    u32 kfresh = g_desc_shared && g_fresh_ubo ? dyn_alloc(256, 256) : ~0u;
     ts_mark(TS_V_WAIT);
     gpu_barrier();   // what earlier draws and kernels wrote is visible
     ts_mark(ts_kind_of(k));
     if (src) hz_access(src, 0, HZ_JOB, 0, 0, 0);   // 0.5.1o
     if (dst) hz_access(dst, 1, HZ_JOB, 0, 0, 0);
     DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo) + 0x1000;   // after the draw uniforms
-    dkCmdBufPushConstants(g_cmd, ubo, 64, 0, 64, q);
+    if (kfresh != ~0u) { memcpy(g_dyn_cpu + kfresh, q, 64); ubo = g_dyn_gpu + kfresh; }
+    else dkCmdBufPushConstants(g_cmd, ubo, 64, 0, 64, q);
     DkBufExtents ub = {ubo, 64};
     dkCmdBufBindUniformBuffers(g_cmd, DkStage_Compute, 0, &ub, 1);
     DkBufExtents sb[2] = {{b0, n0}, {b1, n1}};
@@ -1659,6 +1675,9 @@ void dkr_hz_report(void) {
         chk_fix_text(t, sizeof t);
         msr_receipt("  draw kinds (0.5.1v) per picture: %.1f UI and text, %.1f layer passes, %.1f other; fix: %s, %.1f of its waits per picture",
                     g_cat_n[0] / pics, g_cat_n[1] / pics, g_cat_n[2] / pics, t, g_fix_waits / pics);
+        msr_receipt("  late pictures (0.5.1w): %u top-screen pictures, %u came a frame or more late (over 20 ms after the one before), %u two or more (over 36 ms)",
+                    g_gap_n, g_gap_late, g_gap_late2);
+        g_gap_n = g_gap_late = g_gap_late2 = 0;
         memset(g_cat_n, 0, sizeof g_cat_n);
         g_fix_waits = 0;
         memset(g_bar_n, 0, sizeof g_bar_n);
@@ -2832,7 +2851,7 @@ void dkr_set_draw_opts(int shared_desc, int state_cache) {
     g_x.valid = 0;   // Option A: a kept translation does not outlive a setting change
     g_desc_menu = shared_desc;
     // 0.5.1j: A/B and the trace set the bindings themselves, and go back to the row's choice after
-    if (!g_ab_on && !g_cap_trace && !g_cap_pass && g_cap_req != 2) g_desc_shared = shared_desc;
+    if (!g_ab_on && !g_cap_trace && !g_cap_pass && g_cap_req != 2 && g_rot_state != 1) g_desc_shared = shared_desc;   // 0.5.1w: not while the rotation runs
     g_state_cache = state_cache;
 }
 // For the frame counter: -1 when A/B is off, else the texture bindings of the current turn (1 shared)
@@ -3260,6 +3279,9 @@ static int dk_draw(int indexed) {
         sampler_desc(&sdesc[u], &smp);
     }
 
+    // 0.5.1w: fix 3's uniform memory, taken here: taking ring memory may submit the list, which must
+    // not happen once phase C has bound the target
+    u32 fresh_uo = shared && g_fresh_ubo ? dyn_alloc(VS_UBO_SIZE + FS_UBO_SIZE + ((FSC_UBO_SIZE + 255) & ~255u), 256) : ~0u;
     u32 islot[4] = {0, 1, 2, 3}, sslot[4] = {0, 1, 2, 3};
     if (vals_same) { memcpy(islot, g_x.islot, sizeof islot); memcpy(sslot, g_x.sslot, sizeof sslot); }
     else if (shared) {   // the shared set: the next 4 image slots, samplers by content (0.5.1, see DESC_IMG_N)
@@ -3289,6 +3311,11 @@ static int dk_draw(int indexed) {
         int cat = draw_cat(tex, r[0x80] & 7, (r[0x8F] & 1) && !(r[0x1C6] & 1));
         g_cat_n[cat == CAT_UI ? 0 : cat == CAT_LAYER ? 1 : 2]++;
         if (g_chk_rec && g_chk_n) g_chk_ent[g_chk_n - 1].cat = (u8)cat;
+        if (shared && g_first_ui && cat == CAT_UI && g_prev_cat != CAT_UI) {   // 0.5.1w fix 2
+            dkCmdBufBarrier(g_cmd, DkBarrier_Primitives, 0);
+            g_fix_waits++;
+        }
+        g_prev_cat = cat;
         if (shared && g_fix_set & cat) {
             dkCmdBufBarrier(g_cmd, (DkBarrier)k_cw_mode[g_fix_w], k_cw_inv[g_fix_w]);
             g_cap_pre |= CAP_PRE_BARRIER;
@@ -3381,7 +3408,28 @@ static int dk_draw(int indexed) {
     }
     DkGpuAddr ubo = dkMemBlockGetGpuAddr(g_ubo);
     static u8 last_vs[sizeof vs], last_fs[0x600];
-    int cache = g_state_cache && g_state_valid;
+    static int fresh_bound;   // 0.5.1w: the uniform blocks bound are fix 3's, not g_ubo
+    int cache = g_state_cache && g_state_valid && !fresh_bound;
+    if (fresh_uo != ~0u) {   // 0.5.1w fix 3: this draw's values in memory of its own, bound each draw
+        struct { u32 regs[352]; float depth[4]; } fs3;
+        memcpy(fs3.regs, r + 0x80, sizeof fs3.regs);
+        fs3.depth[0] = pica_f24(r[0x4D]); fs3.depth[1] = pica_f24(r[0x4E]); fs3.depth[2] = (r[0x6D] & 1) ? 0.f : 1.f; fs3.depth[3] = 0;
+        static float fsc3[FSC_N][4];
+        pica_fs_consts(r, fsc3);
+        u8* m = g_dyn_cpu + fresh_uo;
+        memcpy(m, &vs, sizeof vs);
+        memcpy(m + VS_UBO_SIZE, &fs3, sizeof fs3);
+        memcpy(m + VS_UBO_SIZE + FS_UBO_SIZE, fsc3, sizeof fsc3);
+        DkGpuAddr a = g_dyn_gpu + fresh_uo;
+        DkBufExtents ub0 = {a, VS_UBO_SIZE}, ub1 = {a + VS_UBO_SIZE, FS_UBO_SIZE}, ub2 = {a + VS_UBO_SIZE + FS_UBO_SIZE, FSC_UBO_SIZE};
+        dkCmdBufBindUniformBuffers(g_cmd, DkStage_Vertex, 0, &ub0, 1);
+        dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 1, &ub1, 1);
+        dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 2, &ub2, 1);
+        memset(last_vs, 0xA5, sizeof last_vs);   // the next draw without fix 3 pushes everything again
+        memset(last_fs, 0xA5, sizeof last_fs);
+        fresh_bound = 1;
+        g_fix_waits++;   // counted as the fix's work (no wait)
+    } else {
     if (cache && !memcmp(last_vs, &vs, sizeof vs)) g_state_pushes_skipped++;
     else { dkCmdBufPushConstants(g_cmd, ubo, VS_UBO_SIZE, 0, sizeof vs, &vs); memcpy(last_vs, &vs, sizeof vs); }
     struct { u32 regs[352]; float depth[4]; } fs;
@@ -3408,6 +3456,8 @@ static int dk_draw(int indexed) {
         dkCmdBufBindUniformBuffers(g_cmd, DkStage_Vertex, 0, &ub0, 1);
         dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 1, &ub1, 1);
         dkCmdBufBindUniformBuffers(g_cmd, DkStage_Fragment, 2, &ub2, 1);
+        fresh_bound = 0;
+    }
     }
     PH(3);
     DkShader const* sh[2] = {0, 0};
@@ -3993,7 +4043,22 @@ static void dk_latch(int screen) {
         if (msr_fb[0].right != msr_fb[0].left) eye_add(g_eye_right, msr_fb[0].right);
     }
     flush(0);
-    if (screen == 0) { g_rep_pics++; chk_latch(); }   // 0.5.1u: the comparison check starts or ends at a top-screen picture
+    if (screen == 0) {
+        g_rep_pics++;
+        // 0.5.1w: the gaps between top-screen pictures, as the player sees them (a check's pause is left out)
+        static u64 last;
+        u64 now = armTicksToNs(armGetSystemTick());
+        if (last && !g_gap_skip) {
+            u64 gap = now - last;
+            if (gap > 20000000ull) g_gap_late++;
+            if (gap > 36000000ull) g_gap_late2++;
+            g_gap_n++;
+            rot_picture(gap);
+        }
+        if (g_gap_skip) g_gap_skip--;
+        chk_latch();
+        last = armTicksToNs(armGetSystemTick());
+    }   // 0.5.1u: the comparison check starts or ends at a top-screen picture
     g_guard_latches++;   // 0.5.1q: the overwrite guard's picture count
     if (g_shared_test == 12 && g_desc_shared) flush(1);   // 0.5.1q GPU test "Shared: idle each picture"
     u32 i = g_pace_n % (PACE_DEPTH + 1);
@@ -5130,7 +5195,7 @@ void dkr_scaler_selftest(void) {
 #define CHK_REGS 7
 #define CHK_BLK (64u << 10)           // compared in blocks of this size
 #define CHK_STAGE (16u << 20)         // replay results come to the CPU through this, a piece at a time
-#define CHK_CHECKS 12                 // checks per session at most
+#define CHK_CHECKS 20                 // checks per session at most
 #define CHK_FIRST_NS 20000000000ull   // the first check this long after Shared is first seen
 #define CHK_EVERY_NS 15000000000ull
 static const char* const k_cw_name[CW_KINDS] = {"no wait", "full wait with image, shader and descriptor caches cleared", "full wait, nothing cleared",
@@ -5480,9 +5545,14 @@ static void chk_run(void) {
         char fixtxt[160];
         chk_fix_text(fixtxt, sizeof fixtxt);
         msr_receipt("check: the picture has %d UI and text draws, %d layer passes, %d other draws; fix on: %s", cats[0], cats[1], cats[2], fixtxt);
+        if (g_rot_state == 1) rot_check_result(hits);   // 0.5.1w: the rotation's turn gets the result, no grid
         if (!diff) {
             msr_receipt("check: the picture as recorded matched the reference in %d replays (%u MB written by the picture)", CHK_RUNS, written * (CHK_BLK >> 10) >> 10);
             if (g_fix_set) g_chk_fix_ok++;
+            goto done;
+        }
+        if (g_rot_state == 1) {
+            msr_receipt("check: the picture as recorded differs from the reference in %d of %d replays (%u blocks); what differs: %s", hits, CHK_RUNS, diff, names);
             goto done;
         }
         g_chk_fix_ok = 0;
@@ -5532,10 +5602,16 @@ done:
 static void chk_latch(void) {
     if (g_chk_rec) {   // the recorded picture is complete (flush(0) just submitted its last entry)
         g_chk_rec = 0;
+        g_gap_skip = 2;   // 0.5.1w: the pause is not a late picture
         if (g_chk_bad) msr_receipt("check %d: the recorded picture can't be replayed: %s", g_chk_runs + 1, g_chk_why);
         else chk_run();
         g_chk_runs++;
         mutexLock(g_qlock);
+        // 0.5.1w: what was recorded after the last submit (flush_body's own timer mark) goes to the
+        // GPU too. 0.5.1u/v cleared it away, and the GPU timer then waited for that mark for good
+        // (run026: "GPU time: draws 0 ms" from the first check on).
+        dkQueueSubmitCommands(g_q, dkCmdBufFinishList(g_cmd));
+        dkQueueFlush(g_q);
         dkQueueWaitIdle(g_q);
         mutexUnlock(g_qlock);
         g_list_n = 0;
@@ -5546,6 +5622,8 @@ static void chk_latch(void) {
         g_bound_color = g_bound_depth = 0;
         return;
     }
+    int req = g_chk_req;   // 0.5.1w: taken here whatever happens, so the rotation never waits on it
+    g_chk_req = 0;
     if (g_chk_off || g_chk_runs >= CHK_CHECKS) return;
     if (g_chk_fix_ok >= 2) {   // 0.5.1v: the fix held in 2 checks in a row: no more pauses this session
         static int said;
@@ -5557,10 +5635,15 @@ static void chk_latch(void) {
         if (!said) { said = 1; msr_receipt("check: the comparison check runs only with Texture bindings on Shared"); }
     }
     if (!g_desc_shared || !g_desc_mem || g_probe_on || g_ab_on || g_cap_req || g_cap_pass || g_cap_trace || g_gpu_test || g_shared_test) return;
+    if (!req) return;   // 0.5.1w: checks run only when the rotation asks, twice in each Shared turn
+    g_gap_skip = 2;
+    chk_start();
+    return;
     u64 now = armTicksToNs(armGetSystemTick());
     if (!g_chk_next_ns) { g_chk_next_ns = now + CHK_FIRST_NS; return; }
     if (now < g_chk_next_ns) return;
     g_chk_next_ns = now + CHK_EVERY_NS;
+    g_gap_skip = 2;
     chk_start();
 }
 
@@ -5584,4 +5667,88 @@ static int draw_cat(DkImage* const tex[3], u32 on, int lit) {
     if (layer) return CAT_LAYER;
     if (!lit && !vram) return CAT_UI;
     return CAT_OTHER;
+}
+
+// ---- 0.5.1w: the rotation ---------------------------------------------------------------------------
+// From 20 s after the first picture, 20 s turns in a row: Per draw, Shared with fix 2 (a Primitives
+// wait before a UI or text draw that follows another kind), Shared with fix 3 (each draw's values in
+// memory of its own). 3 rounds. In each Shared turn the comparison check replays one picture against
+// the full-wait reference. The first 2 s of a turn are not counted. Then the one kept for the rest of
+// the session: a fix that matched in every check it got and came late no more often than Per draw,
+// the one with the fewest late pictures; otherwise Per draw.
+#define ROT_TURN_NS 20000000000ull
+#define ROT_SETTLE_NS 2000000000ull
+#define ROT_ROUNDS 3
+static const char* const k_rot_name[3] = {"Per draw", "Shared with fix 2 (a Primitives wait before the first UI or text draw after other draws)",
+                                          "Shared with fix 3 (each draw's values in memory of its own, no waits)"};
+static int g_rot_mode, g_rot_turns, g_rot_checked;
+static u64 g_rot_first_ns, g_rot_t0;
+static unsigned g_rot_pics, g_rot_late, g_rot_late2;               // this turn
+static unsigned g_rot_tp[3], g_rot_tl[3], g_rot_tl2[3];            // all turns of each
+static int g_rot_held[3], g_rot_failed[3];
+static void rot_apply(int m) {
+    g_rot_mode = m;
+    g_desc_shared = m != 0;
+    g_first_ui = m == 1;
+    g_fresh_ubo = m == 2;
+    g_x.valid = 0;
+    g_desc_bound = 0;
+    g_prev_cat = 0;
+    g_rot_t0 = armTicksToNs(armGetSystemTick());
+    g_rot_pics = g_rot_late = g_rot_late2 = 0;
+    g_rot_checked = 0;
+}
+static void rot_check_result(int hits) {
+    if (g_rot_mode == 0) return;
+    if (hits) g_rot_failed[g_rot_mode]++;
+    else g_rot_held[g_rot_mode]++;
+}
+static void rot_picture(u64 gap) {
+    u64 now = armTicksToNs(armGetSystemTick());
+    if (g_rot_state == 2) return;
+    if (g_gpu_test || g_shared_test || g_probe_on || g_ab_on || g_cap_req || g_cap_pass || g_cap_trace || !g_desc_mem) return;
+    if (g_rot_state == 0) {
+        if (!g_rot_first_ns) { g_rot_first_ns = now; return; }
+        if (now - g_rot_first_ns < 20000000000ull) return;
+        g_rot_state = 1;
+        msr_receipt("rotation: started: 20 s turns of %s, %s, and %s, %d rounds; the first 2 s of each turn are not counted",
+                    k_rot_name[0], k_rot_name[1], k_rot_name[2], ROT_ROUNDS);
+        rot_apply(0);
+        return;
+    }
+    u64 el = now - g_rot_t0;
+    if (el >= ROT_SETTLE_NS) {
+        g_rot_pics++;
+        if (gap > 20000000ull) g_rot_late++;
+        if (gap > 36000000ull) g_rot_late2++;
+    }
+    // two checks in each Shared turn (a picture can match by chance when it does not show the problem;
+    // run025's checks 1 and 4 matched with no fix at all)
+    if (g_rot_mode && g_rot_checked == 0 && el >= 6000000000ull) { g_rot_checked = 1; g_chk_req = 1; }
+    if (g_rot_mode && g_rot_checked == 1 && el >= 13000000000ull) { g_rot_checked = 2; g_chk_req = 1; }
+    if (el < ROT_TURN_NS || g_chk_rec || g_chk_req) return;   // a check in progress finishes in its turn
+    int m = g_rot_mode;
+    g_rot_tp[m] += g_rot_pics; g_rot_tl[m] += g_rot_late; g_rot_tl2[m] += g_rot_late2;
+    msr_receipt("rotation: turn %d, %s: %u pictures counted, %u a frame or more late, %u two or more late; checks so far: %d matched, %d differed",
+                g_rot_turns + 1, k_rot_name[m], g_rot_pics, g_rot_late, g_rot_late2, g_rot_held[m], g_rot_failed[m]);
+    g_rot_turns++;
+    if (g_rot_turns < 3 * ROT_ROUNDS) { rot_apply((m + 1) % 3); g_gap_skip = 1; return; }
+    // the choice
+    double rate[3];
+    for (int k = 0; k < 3; k++) {
+        rate[k] = g_rot_tp[k] ? (double)g_rot_tl[k] / g_rot_tp[k] : 1.0;
+        msr_receipt("rotation: %s in all: %u pictures, %.1f%% a frame or more late, %.1f%% two or more; checks: %d matched, %d differed",
+                    k_rot_name[k], g_rot_tp[k], 100.0 * rate[k], g_rot_tp[k] ? 100.0 * g_rot_tl2[k] / g_rot_tp[k] : 0.0, g_rot_held[k], g_rot_failed[k]);
+    }
+    int pick = 0;
+    for (int k = 1; k < 3; k++) {
+        int ok = !g_rot_failed[k] && g_rot_held[k] > 0 && rate[k] <= rate[0];
+        if (!ok) continue;
+        if (pick == 0 || rate[k] < rate[pick]) pick = k;
+    }
+    rot_apply(pick);
+    g_rot_state = 2;
+    g_gap_skip = 1;
+    msr_receipt("rotation: done; kept for the rest of the session: %s%s", k_rot_name[pick],
+                pick ? "" : g_chk_off ? " (the check could not run this session, so no fix was confirmed)" : " (no fix matched in every check with no more late pictures than Per draw)");
 }
