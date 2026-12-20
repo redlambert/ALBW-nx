@@ -182,9 +182,16 @@ static DkImage g_lut_stand;   // SV_LUT: an image of the light tables' size that
 // the suspect test's plan, names and state (driven by rot_picture, at the end of this file)
 #define SW_GAP_NS 12000000000ull
 #define SW_SCALE_SETTLE_NS 5000000000ull
-static const u8 k_sw_plan[] = {SV_CTRL, SV_REBIND, SV_NODEPTH, SV_FLAT, SV_LUT, SV_WAITS,
-                               SV_CTRL, SV_REBIND, SV_NODEPTH, SV_FLAT, SV_LUT, SV_WAITS,
-                               SV_NATIVE, SV_NATIVE, SV_NATIVE};
+// 0.5.1z: run030 ruled out depth and stencil (check 3) and the light tables (check 5), and the GPU
+// faulted (deko3d error 2359-0001) as test 6 "all waits" began. So: four rounds of control, draw
+// settings and flat UI, three controls at native size, and the all-waits checks last of all, so a
+// crash there costs no other result.
+static const u8 k_sw_plan[] = {SV_CTRL, SV_REBIND, SV_FLAT,
+                               SV_CTRL, SV_REBIND, SV_FLAT,
+                               SV_CTRL, SV_REBIND, SV_FLAT,
+                               SV_CTRL, SV_REBIND, SV_FLAT,
+                               SV_NATIVE, SV_NATIVE, SV_NATIVE,
+                               SV_WAITS, SV_WAITS};
 #define SW_N ((int)sizeof k_sw_plan)
 static const char* const k_sv_short[SV_KINDS] = {"none", "control", "draw settings", "no depth/stencil", "flat UI", "light tables", "all waits", "native size"};
 static const char* const k_sv_long[SV_KINDS] = {"none", "nothing changed (control)", "every draw setting derived and bound again on every draw",
@@ -193,13 +200,14 @@ static const char* const k_sv_long[SV_KINDS] = {"none", "nothing changed (contro
 static const char* const k_sv_rows[SV_KINDS] = {"", "baseline", "#16 #18 #19", "#14 #15", "#10 #13 #17", "#13", "#11 #12", "#24"};
 static int g_sw_i, g_sw_wait_check, g_sw_scale0;
 static int g_sw_res[SW_N];   // differing replays of each check, -1 no usable result
+static int g_sw_scr[SW_N];   // 0.5.1z: of those, replays where a colour render target (or its VRAM copy) differed
 static u64 g_sw_first_ns, g_sw_next_ns, g_sw_done_ns;
 static volatile unsigned g_rot_label_ver;
 static unsigned g_sw_saved;   // suspect kinds whose pictures were saved
 static int g_prev_cat;
 static int g_rot_state;   // 0 not started, 1 running, 2 done
 static int g_chk_req;     // the rotation asks for a check at the next top-screen picture
-static void rot_check_result(int hits);
+static void rot_check_result(int hits, int scr);
 // 0.5.1u: barriers per picture, by kind, for the receipt
 static unsigned g_bar_n[5], g_light_frag, g_light_full, g_rep_pics, g_rep_desc_img;
 
@@ -5662,6 +5670,26 @@ static void chk_save_list(void) {
         if (!on_surf && g_chk_sv_nblk < CHK_SAVE_BLKS) g_chk_sv_blk[g_chk_sv_nblk++] = b;
     }
 }
+// 0.5.1z: does any block that differs now lie over a colour render target, or over VRAM that holds
+// one (the picture the screens show)? run030 check 2 differed only in VRAM no target covers.
+static int chk_screen_diff(void) {
+    for (u32 b = 0; b < g_chk_nblk; b++) {
+        if (g_chk_cur[b] == g_chk_ref[b]) continue;
+        int r = chk_region_of(b);
+        u32 off = (b - g_chk_reg[r].first_blk) * CHK_BLK;
+        for (int k = 0; k < MAX_SURF; k++) {
+            Surf* s = &g_surf[k];
+            if (!s->used || s->depth) continue;
+            HzImg* h = hz_find(&s->img, 0);
+            if (h && h->mem == g_chk_reg[r].mem && h->off < off + CHK_BLK && off < h->off + h->size) return 1;
+            if (g_chk_reg[r].mem == g_vram) {
+                u32 ga = VRAM_BASE + off;
+                if (s->addr < ga + CHK_BLK && ga < s->addr + s->bytes) return 1;
+            }
+        }
+    }
+    return 0;
+}
 // The listed targets and blocks as they are in live memory now, tagged "wrong" or "right".
 static void chk_save_now(const char* tag) {
     u8* stage = (u8*)dkMemBlockGetCpuAddr(g_chk_stage);
@@ -5769,12 +5797,13 @@ static void chk_run(void) {
         int cats[3] = {0, 0, 0};
         for (u32 i = 0; i + 1 < g_chk_n; i++) if (g_chk_ent[i].draw >= 0) cats[g_chk_ent[i].cat == CAT_UI ? 0 : g_chk_ent[i].cat == CAT_LAYER ? 1 : 2]++;
         u32 diff = 0, first = 0;
-        int hits = 0;
+        int hits = 0, scr = 0;
         chk_plan_cat(0, CW_NONE);
         for (int run = 0; run < CHK_RUNS; run++) {
             u32 d = chk_replay(g_chk_plan, 1, &fd);
             if (!d) continue;
             hits++;
+            if (chk_screen_diff()) scr++;   // 0.5.1z
             if (!diff) {
                 diff = d;
                 first = (u32)run + 1;
@@ -5794,14 +5823,14 @@ static void chk_run(void) {
         if (g_rot_state == 1)   // 0.5.1y
             msr_receipt("check: suspect test %d of %d: %s; the UI and text draws recorded: %u, depth test on (not Always) in %u, depth writes in %u, stencil in %u; changed: %u flat, %u without depth and stencil, %u unlit draws with the stand-in light tables",
                         g_sw_i + 1, SW_N, k_sv_long[g_sv], g_sv_ui_n, g_sv_ui_depth, g_sv_ui_dwrite, g_sv_ui_stencil, g_sv_ui_flat, g_sv_ui_nodepth, g_sv_lut_swaps);
-        if (g_rot_state == 1) rot_check_result(hits);   // 0.5.1w: the rotation's turn gets the result, no grid
+        if (g_rot_state == 1) rot_check_result(hits, scr);   // 0.5.1w: the rotation's turn gets the result, no grid
         if (!diff) {
             msr_receipt("check: the picture as recorded matched the reference in %d replays (%u MB written by the picture)", CHK_RUNS, written * (CHK_BLK >> 10) >> 10);
             if (g_fix_set) g_chk_fix_ok++;
             goto done;
         }
         if (g_rot_state == 1) {
-            msr_receipt("check: the picture as recorded differs from the reference in %d of %d replays (%u blocks); what differs: %s", hits, CHK_RUNS, diff, names);
+            msr_receipt("check: the picture as recorded differs from the reference in %d of %d replays (%u blocks; a colour render target or its VRAM copy in %d of them); what differs: %s", hits, CHK_RUNS, diff, scr, names);
             goto done;
         }
         g_chk_fix_ok = 0;
@@ -5930,8 +5959,14 @@ static int draw_cat(DkImage* const tex[3], u32 on, int lit) {
 // tables and all waits at the scaler's size, then three controls at native size, then the scaler back.
 // Shared throughout (the menu row is ignored until it ends), with 0.5.1x's rules and fixes off. At the
 // end, a verdict per suspect row of docs/handoff.md. g_rot_state is kept as the name: 1 running, 2 done.
-static void rot_check_result(int hits) {
-    if (g_rot_state == 1 && g_sw_wait_check && g_sw_i < SW_N) g_sw_res[g_sw_i] = hits;
+static void rot_check_result(int hits, int scr) {
+    if (g_rot_state == 1 && g_sw_wait_check && g_sw_i < SW_N) {
+        g_sw_res[g_sw_i] = hits;
+        g_sw_scr[g_sw_i] = scr;
+        // 0.5.1z: each result at once, so a crash later in the test still leaves it in the receipt
+        msr_receipt("suspects: test %d of %d (%s): the picture differed in %d of %d replays, a colour render target or its VRAM copy in %d",
+                    g_sw_i + 1, SW_N, k_sv_short[k_sw_plan[g_sw_i]], hits, CHK_RUNS, scr);
+    }
 }
 // The label main_nx.c shows on the screen (0: none), a number that changes with the text.
 unsigned dkr_rot_label(char* out, size_t n) {
@@ -5947,24 +5982,28 @@ unsigned dkr_rot_label(char* out, size_t n) {
     return 0;
 }
 static void sw_verdicts(void) {
-    int dif[SV_KINDS] = {0}, rep[SV_KINDS] = {0}, chk[SV_KINDS] = {0}, chk_diff[SV_KINDS] = {0}, bad[SV_KINDS] = {0};
+    // 0.5.1z: verdicts go by the replays where the picture the screens show differed (a colour render
+    // target or its VRAM copy); differences only elsewhere are counted on their own ("other")
+    int dif[SV_KINDS] = {0}, rep[SV_KINDS] = {0}, chk[SV_KINDS] = {0}, chk_diff[SV_KINDS] = {0}, bad[SV_KINDS] = {0}, oth[SV_KINDS] = {0};
     for (int i = 0; i < SW_N; i++) {
         int v = k_sw_plan[i];
         if (g_sw_res[i] < 0) { bad[v]++; continue; }
         chk[v]++;
         rep[v] += CHK_RUNS;
-        dif[v] += g_sw_res[i];
-        if (g_sw_res[i]) chk_diff[v]++;
+        dif[v] += g_sw_scr[i];
+        oth[v] += g_sw_res[i] - g_sw_scr[i];
+        if (g_sw_scr[i]) chk_diff[v]++;
     }
-    msr_receipt("suspects: control at the scaler's size: %d usable checks, %d differed (%d of %d replays); %d could not be used",
-                chk[SV_CTRL], chk_diff[SV_CTRL], dif[SV_CTRL], rep[SV_CTRL], bad[SV_CTRL]);
+    msr_receipt("suspects: control at the scaler's size: %d usable checks, %d differed on screen (%d of %d replays, %d only elsewhere); %d could not be used",
+                chk[SV_CTRL], chk_diff[SV_CTRL], dif[SV_CTRL], rep[SV_CTRL], oth[SV_CTRL], bad[SV_CTRL]);
     int base = chk_diff[SV_CTRL] > 0;
     if (!base) msr_receipt("suspects: no control picture showed the problem, so the results below can't name a cause (a change that matched may have matched by chance)");
     for (int v = SV_REBIND; v < SV_KINDS; v++) {
         if (v == SV_NATIVE) continue;
         const char* verdict = !chk[v] ? "NO RESULT (no usable check)" : dif[v] ? "RULED OUT (still differed)" : base ? "CAUSE: every replay came out right with this change" : "matched, but so did every control";
-        msr_receipt("suspects: %s, rows %s: %s; %d usable checks, %d of %d replays differed, %d could not be used",
-                    k_sv_long[v], k_sv_rows[v], verdict, chk[v], dif[v], rep[v], bad[v]);
+        if (v == SV_NODEPTH || v == SV_LUT) continue;   // 0.5.1z: not in the plan (ruled out in run030)
+        msr_receipt("suspects: %s, rows %s: %s; %d usable checks, %d of %d replays differed on screen, %d only elsewhere, %d could not be used",
+                    k_sv_long[v], k_sv_rows[v], verdict, chk[v], dif[v], rep[v], oth[v], bad[v]);
     }
     {
         const char* verdict = !chk[SV_NATIVE] ? "NO RESULT (no usable check)" : dif[SV_NATIVE] ? "RULED OUT (native size still differed)" :
@@ -5987,12 +6026,15 @@ static void rot_picture(u64 gap) {
         g_dk_rules = g_first_ui = g_fresh_ubo = 0;
         g_x.valid = 0;
         g_desc_bound = 0;
-        for (int i = 0; i < SW_N; i++) g_sw_res[i] = -1;
+        for (int i = 0; i < SW_N; i++) {
+            g_sw_res[i] = -1;
+            g_sw_scr[i] = 0;
+        }
         g_sw_i = 0;
         g_sw_next_ns = now;
         g_sw_scale0 = g_scale_req;
         g_rot_label_ver++;
-        msr_receipt("suspects: started: %d checks, each recording its picture with one change (control, draw settings, depth and stencil, flat UI, light tables, all waits; twice; then 3 controls at native size); Shared until the end; the test in use is shown on the screen", SW_N);
+        msr_receipt("suspects: started: %d checks, each recording its picture with one change (control, draw settings, flat UI; four rounds; then 3 controls at native size; then all waits twice, last); Shared until the end; the test in use is shown on the screen", SW_N);
         return;
     }
     if (g_chk_rec || g_chk_req) return;   // a check in progress
@@ -6006,6 +6048,10 @@ static void rot_picture(u64 gap) {
             g_scale_req = 2;
             g_sw_next_ns = now + SW_SCALE_SETTLE_NS;
             msr_receipt("suspects: the 3D screen goes to native size for the next checks");
+        } else if (g_sw_i < SW_N && k_sw_plan[g_sw_i] != SV_NATIVE && g_scale_req != g_sw_scale0) {   // 0.5.1z: back to the menu's size (the all-waits checks come after the native ones)
+            g_scale_req = g_sw_scale0;
+            g_sw_next_ns = now + SW_SCALE_SETTLE_NS;
+            msr_receipt("suspects: the 3D screen goes back to the menu's size for the next checks");
         }
         if (g_sw_i >= SW_N) {
             g_scale_req = g_sw_scale0;

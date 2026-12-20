@@ -2,6 +2,23 @@
 
 Newest first.
 
+## 2026-12-19: 0.5.1z, the suspect test again with the crash moved last (run030)
+
+- run030 (0.5.1y, CPU 1224 MHz, GPU 460 MHz, file select screen): 5 of 15 checks ran. Control and flat
+  UI matched (6 of 6 each). Depth and stencil off differed 6 of 6, the saved picture showing the flicker
+  itself ("New file" came out "ile"): rows #14 and #15 ruled out. Light tables stand-in differed 4 of 6
+  (bottom edge of the "3" box missing): row #13 ruled out. Draw settings differed 6 of 6, but only in one
+  VRAM block (003A0000) no colour target covers; the screen picture was right in every replay.
+  UI draws per picture: 72 to 103; depth test on in 12 to 48, depth writes 3 to 4, stencil in 16 to 56
+- The game crashed as test 6 "all waits" started: Atmosphere report 2359-0001, deko3d's own abort with
+  DkResult_Fail (module 359), the graphics thread at albw-nx + 0x1afae5c. In deko3d's source almost every
+  runtime path to that error means the GPU channel went into an error state (a GPU fault), so this is a
+  GPU fault under every wait issued, as 0.5.1s's "Shared: wait" crash was (a theory until the .elf
+  resolves the call)
+- 0.5.1z: verdicts count only replays where a colour render target or its VRAM copy differed; each
+  check's result is written as soon as it ends; plan: control, draw settings, flat UI four times, three
+  native-size controls, then all waits twice at the very end (scaler restored first)
+
 ## 2026-12-19: 0.5.1y, the suspect test (run029)
 
 - run029 (0.5.1x): Dekopon rules differed in 8 of 8 checks, flicker unchanged by eye; Shared 0.2% late

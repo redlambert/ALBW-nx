@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-19 (0.5.1w).
+on 2026-12-19 (0.5.1z).
 
 ## What this is
 
@@ -375,21 +375,21 @@ attached (hz_access logs it whenever ds is bound), not that depth is tested or w
 | 7 | Overwrites of memory the GPU still needs | Ruled out | guard 0 hits |
 | 8 | Several submits per picture | Ruled out | idle each submit, 0.5.1s |
 | 9 | Eye reuse, skip unseen work, HD textures | Ruled out | off |
-| 10 | Letter texture contents | Partly | copies rare; VRAM-converted textures not checked. 0.5.1y: flat UI |
-| 11 | VRAM conversion jobs | Partly | waits in code, never tested. 0.5.1y: all waits |
-| 12 | Render target clears and switches | Partly | waits exist, never tested. 0.5.1y: all waits |
-| 13 | Light tables image | Not checked | 0.5.1y: light tables stand-in, flat UI |
-| 14 | Depth test | Not checked | 0.5.1y: no depth/stencil, and logged |
-| 15 | Stencil test | Not checked | 0.5.1y: no depth/stencil, and logged |
-| 16 | Draw settings skipped by kept draw states | Not checked | 0.5.1 clue: Draw state Full or State uploads Every draw stopped it. 0.5.1y: draw settings |
-| 17 | Texture handles | Not checked | 0.5.1y: flat UI |
-| 18 | Scissor and viewport | Not checked | 0.5.1y: draw settings |
-| 19 | Blend and color write | Not checked | 0.5.1y: draw settings |
+| 10 | Letter texture contents | Open | run030: flat UI matched once, but so did the one control. 0.5.1z: flat UI x4 |
+| 11 | VRAM conversion jobs | Open | run030: the all-waits check crashed the GPU (2359-0001). 0.5.1z: all waits last |
+| 12 | Render target clears and switches | Open | as #11 |
+| 13 | Light tables image | Ruled out | run030 check 5: stand-in still differed 4 of 6, on screen |
+| 14 | Depth test | Ruled out | run030 check 3: off for UI, still differed 6 of 6 ("ile") |
+| 15 | Stencil test | Ruled out | run030 check 3, same |
+| 16 | Draw settings skipped by kept draw states | Open | run030 check 2: screen right 6 of 6, one VRAM block off screen differed; control also right. 0.5.1z: x4 |
+| 17 | Texture handles | Open | as #10 |
+| 18 | Scissor and viewport | Open | as #16 |
+| 19 | Blend and color write | Open | as #16 |
 | 20 | Alpha test | Ruled out | its values travel with #1 |
 | 21 | Stale caches of any kind | Ruled out | 0.5.1s |
 | 22 | Pixel shader code changing in use | Ruled out | compiled shaders are append-only |
 | 23 | The game itself | Ruled out | Per draw never flickers |
-| 24 | Resolution scaler | Not checked | 0.5.1y: native-size controls |
+| 24 | Resolution scaler | Not checked | run030 did not reach it. 0.5.1z: native-size controls |
 | 25 | deko3d's own waits | Not testable directly | what is left if every other row is ruled out |
 
 0.5.1y (to be uploaded): the suspect test replaces the rotation (rot_picture, at the end of dk_pica.c).
@@ -406,10 +406,26 @@ picture logs its UI draws' depth test, depth write and stencil use ("check: susp
 saved once per suspect kind. At the end, "suspects:" lines give each row RULED OUT, CAUSE, or NO RESULT.
 On-screen label "Test N/15: ...". CHK_CHECKS 24. Label 512 wide.
 
+run030 (0.5.1y, CPU 1224, GPU 460, file select): 5 of 15 checks before a crash. 1 control matched, 2 draw
+settings differed only in VRAM 003A0000 (no target there; screen right), 3 depth and stencil off differed
+6 of 6 with the flicker on screen, 4 flat UI matched, 5 light tables differed 4 of 6 on screen. Test 6 "all
+waits" crashed: Atmosphere 2359-0001 = deko3d abort, DkResult_Fail. In deko3d's source (dk_queue.cpp,
+gpu_error.cpp, dk_swapchain.cpp) that error at run time almost always follows the GPU channel entering an
+error state (a GPU fault), which deko3d's release build reports with no message. 0.5.1s's "Shared: wait"
+crash looks the same. Crash addresses: graphics thread PC albw-nx + 0x1afae5c, our frames + 0xf91c,
++ 0xffcc, + 0x186f8, + 0x2fb34, + 0x31a64 (resolve with the 0.5.1y .elf).
+
+0.5.1z (to be uploaded): plan control, draw settings, flat UI x4, 3 native controls, all waits x2 last (the
+scaler goes back to the menu's size, 5 s to settle, before them). g_sw_scr / chk_screen_diff: replays where
+a colour render target or VRAM holding one differed; verdicts use only those, "only elsewhere" counted on
+its own. A "suspects: test N of 17" line after every check. Depth/stencil and light-table checks dropped.
+
 ## Next step
 
-Read the "suspects:" lines and the per-check depth and stencil counts. A row marked CAUSE: build the fix
-around that change (only for the draws that need it) and confirm with Alec's eyes. Every row ruled out:
+Read the "suspects: test N" lines (they survive a crash) and the verdicts. Controls must differ on screen
+for any verdict to count. A row marked CAUSE: build the fix around that change (only for the draws that
+need it) and confirm with Alec's eyes. If the all-waits checks crash again, resolve the addresses with the
+.elf of that build. Every row ruled out:
 row #25 or two causes at once; tell Alec plainly and settle on Per draw unless a two-change test is
 agreed. Keep the suspects table current.
 
