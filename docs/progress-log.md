@@ -2,6 +2,16 @@
 
 Newest first.
 
+## 2026-12-20: 0.5.2e, HD textures: rebind, bottom screen at the larger size, 2.5x and 3x (run039)
+
+- run039 (0.5.2d, HD on, 1.5x): the map/items page flickered (rupee count red, B sword missing, tabs
+  dark for single frames) on HD-replaced textures: the UI rebind skipped any draw with an HD texture.
+  37 of 331 pack textures matched; they looked low res because the bottom screen was shrunk to 320x240
+  on its way out and stretched up to 3x, and the scaler stopped at 2x
+- 0.5.2e: HD textures count as the texture they replace in the UI test; the bottom screen is shown
+  from a large picture of the same target (k_hires reads its 320 rows); 3D screen resolution adds 2.5x
+  and 3x; receipt lines for HD UI draws and bottom screen large pictures. Details in handoff.md
+
 ## 2026-12-19: 0.5.2d, Shared with a rebind before UI draws is the default (run034 to run036)
 
 - run035/036 (0.5.2c): no flicker with the shared set bound again before UI and text draws, nor with

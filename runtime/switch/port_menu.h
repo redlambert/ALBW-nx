@@ -16,7 +16,7 @@ typedef struct {
     int gpu;           // GPU clock choice (port_menu.c k_gpu_hz), 0 the system's own
     int show_fps;      // the frame counter
     int sync;          // GPU sync: 0 Safe, 1 Fewer waits, 2 Lean (dk_pica.c gpu_barrier)
-    int scale;         // resolution scaler for the 3D top screen: 0 1x, 1 1.5x, 2 2x (dk_pica.c g_scale)
+    int scale;         // resolution scaler for both screens: 0 1x, 1 1.5x, 2 2x, 3 2.5x, 4 3x (dk_pica.c g_scale; 0.5.2e: 2.5x, 3x)
     int gxthread;      // the graphics thread: 0 on (os/hle_hid_gsp.c msr_gx_async), 1 off
     int fps60;         // frame rate: 0 the 3DS's 30, 1 60 (os/sched.c msr_frame_limit_ms)
     int pacing;        // frame pacing: 1 the game stays at most a few pictures ahead of the GPU (dk_pica.c dk_latch), 0 off

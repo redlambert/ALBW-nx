@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.5.2d"
+#define MSR_VERSION "0.5.2e"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -301,6 +301,7 @@ static int g_gpu_render;
 static int g_debug;   // sdmc:/switch/albw-nx/debug exists: a test run
 static int g_shot_request, g_shots_left = 6;   // pictures of both screens when the pause view first comes up
 static unsigned g_hires_shown, g_native_shown, g_hires_held;
+static unsigned g_bhires_shown, g_bnative_shown, g_bhires_held;   // 0.5.2e: the same for the bottom screen
 // A picture of the whole Switch output (scaler, HUD and all) as tNNN_screen.png: with each automatic
 // pair of pictures, and on both sticks pressed in together.
 static int g_out_shot;
@@ -479,18 +480,41 @@ static void present(void) {
             g_native_shown++;
         }
     }
+    // 0.5.2e: the bottom screen the same way (dk_pica.c hires_capture: its 320 rows of the same
+    // target), shown wherever the bottom screen is (its place in the layout, or the minimap)
+    DkImage* bhi = 0;
+    u32 bhw = 0, bhh = 0;
+    int minimap = g_set.layout == LAYOUT_TOP_ONLY && g_set.minimap && !g_map_view && albw_ui_gameplay();
+    if ((br.w || minimap) && g_gpu_render) {
+        int dkr_hires_screen(int screen, u32 addr, DkImage** img, u32* w, u32* h);
+        static int bstreak;
+        if (dkr_hires_screen(1, msr_fb[1].left, &bhi, &bhw, &bhh)) {
+            if (bstreak < 30) {
+                bstreak++;
+                bhi = 0;
+                g_bhires_held++;
+                g_bnative_shown++;
+            } else g_bhires_shown++;
+        } else {
+            bstreak = 0;
+            g_bnative_shown++;
+        }
+    }
+    if ((tr.w && hi) || bhi) dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image);   // the renderer's kernel wrote them
     if (tr.w && hi) {
         DkImageView hv;
         dkImageViewDefaults(&hv, hi);
         DkImageRect hs = {0, 0, 0, hw, hh, 1};
-        dkCmdBufBarrier(g_cmd, DkBarrier_Full, DkInvalidateFlags_Image);   // the renderer's kernel wrote it
         dkCmdBufBlitImage(g_cmd, &hv, &hs, &fbv, &td, DkBlitFlag_FilterLinear, 0);
     } else if (tr.w) dkCmdBufBlitImage(g_cmd, &sv[0], &ts, &fbv, &td, DkBlitFlag_FilterLinear, 0);
-    if (br.w) dkCmdBufBlitImage(g_cmd, &sv[1], &bs, &fbv, &bd, DkBlitFlag_FilterLinear, 0);
+    DkImageView bhv;
+    DkImageRect bhs = {0, 0, 0, bhw, bhh, 1};
+    if (bhi) dkImageViewDefaults(&bhv, bhi);
+    if (br.w) dkCmdBufBlitImage(g_cmd, bhi ? &bhv : &sv[1], bhi ? &bhs : &bs, &fbv, &bd, DkBlitFlag_FilterLinear, 0);
     // test15 minimap: during play, the bottom screen small in the top right corner (port menu)
-    if (g_set.layout == LAYOUT_TOP_ONLY && g_set.minimap && !g_map_view && albw_ui_gameplay()) {
+    if (minimap) {
         DkImageRect md = {FB_W - 40 - 8 - 288, FB_H - 8 - 216, 0, 288, 216, 1};   // 0.9x, inside the top screen's right edge
-        dkCmdBufBlitImage(g_cmd, &sv[1], &bs, &fbv, &md, DkBlitFlag_FilterLinear, 0);
+        dkCmdBufBlitImage(g_cmd, bhi ? &bhv : &sv[1], bhi ? &bhs : &bs, &fbv, &md, DkBlitFlag_FilterLinear, 0);
     }
     // test15 highlight: the selected button of the bottom screen page, a yellow frame.
     // 0.5.1h: with the right stick pointer in use, the pointer instead (a yellow cross, a square in
@@ -1394,6 +1418,15 @@ int main(int argc, char** argv) {
                                 dkr_hires_count(), g_hires_shown, g_native_shown, hw[0], hw[1], g_hires_held, dkr_shadow_count());
                     g_hires_held = 0;
                     g_hires_shown = g_native_shown = 0;
+                    // 0.5.2e: the bottom screen's large pictures (shown where the layout or minimap shows it)
+                    unsigned dkr_hires_count_bottom(unsigned refused[4]);
+                    void dkr_hires_why_screen(int screen, unsigned out[2]);
+                    unsigned bref[4], bw[2];
+                    unsigned bmade = dkr_hires_count_bottom(bref);
+                    dkr_hires_why_screen(1, bw);
+                    msr_receipt("  bottom screen at the larger size: %u pictures made, %u shown from them, %u at native size (%u with no large picture made, %u with it dropped by a later write, %u held back until 30 in a row had one); transfers with no large picture: %u flags, %u input not a whole 240x400 target, %u no scaled target there, %u target image older than VRAM",
+                                bmade, g_bhires_shown, g_bnative_shown, bw[0], bw[1], g_bhires_held, bref[0], bref[1], bref[2], bref[3]);
+                    g_bhires_held = g_bhires_shown = g_bnative_shown = 0;
                 }
                 static unsigned last_skip, last_total, last_realign;
                 extern unsigned fp_realigned;

@@ -195,7 +195,7 @@ void port_menu_init(const char* settings_path) {
             else if (sscanf(line, "copies=%d", &v) == 1) g_set.copies = v != 0;
             else if (sscanf(line, "screens=%d", &v) == 1) g_set.screens_vram = v != 0;
             else if (sscanf(line, "xlate2=%d", &v) == 1) g_set.xlate = v >= 0 && v <= 2 ? v : 2;
-            else if (sscanf(line, "scale=%d", &v) == 1 && v >= 0 && v < 3) g_set.scale = v;
+            else if (sscanf(line, "scale=%d", &v) == 1 && v >= 0 && v < 5) g_set.scale = v;   // 0.5.2e: 2.5x and 3x
             else if (sscanf(line, "fps60=%d", &v) == 1) g_set.fps60 = v != 0;
             else if (sscanf(line, "gxthread=%d", &v) == 1) g_set.gxthread = v != 0;
             else if (sscanf(line, "pacing=%d", &v) == 1) g_set.pacing = v != 0;
@@ -295,7 +295,7 @@ static void draw(void) {
         else if (r == ROW_SKIP) { label = "Skip unseen work"; snprintf(v, sizeof v, "< %s >", g_set.noskip ? "Off" : "On"); }
         else if (r == ROW_STATE) { label = "State uploads"; snprintf(v, sizeof v, "< %s >", g_set.state_every ? "Every draw" : "On change"); }
         else if (r == ROW_HDTEX) { label = "HD textures"; snprintf(v, sizeof v, "< %s >", g_set.hdtex ? "On" : "Off"); }
-        else if (r == ROW_SCALE) { static const char* sn[3] = {"1x (native)", "1.5x", "2x"}; label = "3D screen resolution"; snprintf(v, sizeof v, "< %s >", sn[g_set.scale]); }
+        else if (r == ROW_SCALE) { static const char* sn[5] = {"1x (native)", "1.5x", "2x", "2.5x", "3x"}; label = "3D screen resolution"; snprintf(v, sizeof v, "< %s >", sn[g_set.scale]); }
         else if (r == ROW_XLATE) { static const char* m[3] = {"Translated", "Full", "Check"}; label = "Draw state"; snprintf(v, sizeof v, "< %s >", m[g_set.xlate]); }
         else if (r == ROW_SCREENS) { label = "Screens"; snprintf(v, sizeof v, "< %s >", g_set.screens_vram ? "Through VRAM" : "Direct"); }
         else if (r == ROW_COPIES) { label = "Copies"; snprintf(v, sizeof v, "< %s >", g_set.copies ? "Through VRAM" : "From images"); }
@@ -418,9 +418,9 @@ u32 port_menu_input(u64 held) {
             g_dirty = 1;
         }
         if (dx && g_row == ROW_SCALE) {
-            g_set.scale = (g_set.scale + 3 + dx) % 3;
+            g_set.scale = (g_set.scale + 5 + dx) % 5;
             dkr_set_scale(2 + g_set.scale);
-            msr_receipt("menu: 3D screen resolution %s", g_set.scale == 0 ? "1x" : g_set.scale == 1 ? "1.5x" : "2x");
+            msr_receipt("menu: 3D screen resolution %s", g_set.scale == 0 ? "1x" : g_set.scale == 1 ? "1.5x" : g_set.scale == 2 ? "2x" : g_set.scale == 3 ? "2.5x" : "3x");
             g_dirty = 1;
         }
         if ((dx || (down & HidNpadButton_A)) && g_row == ROW_HDTEX) {

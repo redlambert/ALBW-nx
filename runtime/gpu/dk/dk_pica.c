@@ -85,9 +85,12 @@ static unsigned g_gap_n, g_gap_late, g_gap_late2;
 // 65). 0.5.2c also tried UI draws bound as Per draw (no flicker, about the same cost) and a rebind
 // before every draw (no flicker, Per draw's speed). Binding a set, not the texture numbers, is what
 // kept Per draw from flickering. UI and text draws: lighting off and every texture used from the
-// game's main memory, or none.
+// game's main memory, or none. 0.5.2e: an HD texture pack's replacement counts as a main-memory
+// texture (run039: with HD textures on, the font and HUD icons are pack textures, those draws got no
+// rebind, and the rupee count, the B sword and the page tabs flickered as under Shared alone).
 static int g_ui_mode;   // 1: the rebind on (Shared from the menu)
 static unsigned g_ui_draws, g_ui_rebinds;   // per report
+static unsigned g_ui_hd_draws, g_ui_hd_skip;   // 0.5.2e: UI draws with an HD texture; unlit draws whose HD texture came from VRAM (no rebind)
 // 0.5.1u: barriers per picture, by kind, for the receipt
 static unsigned g_bar_n[5], g_light_frag, g_light_full, g_rep_pics, g_rep_desc_img;
 
@@ -176,10 +179,11 @@ void dkr_xlate_stats(unsigned out[5]) {
 // The resolution scaler (port menu): the top screen's 3D render targets (240 x 400, in VRAM) and
 // their depth buffers are drawn at g_scale / 2 times their size. Everything that reads them back to
 // the 3DS's VRAM shrinks them again (vram_ops.inc img_read_s); the top screen itself is shown from
-// the large image (k_hires). 2 is 1x, 3 is 1.5x, 4 is 2x.
+// the large image (k_hires). 2 is 1x, 3 is 1.5x, 4 is 2x, 5 is 2.5x, 6 is 3x (0.5.2e; the bottom screen
+// too, see hires_capture).
 static int g_scale = 2;
 static volatile int g_scale_req = 2;
-void dkr_set_scale(int halves) { if (halves >= 2 && halves <= 4) g_scale_req = halves; }
+void dkr_set_scale(int halves) { if (halves >= 2 && halves <= 6) g_scale_req = halves; }   // 0.5.2e: up to 3x
 static int scale_fits(u32 w, u32 h) { return g_scale != 2 && w == 240 && h == 400; }
 
 #define MAX_SURF 32
@@ -1026,7 +1030,7 @@ static void sync_range(u32 a, u32 n) {
 // from the snapshot at the scaler's size (k_texup) instead of from VRAM. Any other write to the
 // copy's bytes drops it.
 #define SHADOW_N 6
-#define SHADOW_SLOT (4u << 20)   // a 2x snapshot (480 x 800) and a 2x texture (512 x 1024) fit
+#define SHADOW_SLOT (10u << 20)   // 0.5.2e: a 3x snapshot (720 x 1200) and a 3x texture (768 x 1536) fit (4 MB held 2x)
 typedef struct {
     u32 dst, span, tw, rows, fmt;
     u32 sw, sh;                  // the snapshot's size
@@ -1231,11 +1235,23 @@ static volatile int g_hd_on = 1;   // port menu "HD textures": off draws the ori
 void dkr_set_hdtex(int on) { g_hd_on = on != 0; }
 #define TEX_OUT(t) ((t)->hd && g_hd_on ? (t)->hd : &(t)->img)
 
+static unsigned g_hd_tries, g_hd_hits, g_hd_miss_logged;   // 0.5.2e: per report; first misses logged
 static DkImage* hd_lookup(u32 v, u32 fmt, u32 w, u32 h, int vram) {
     if (!g_hd_n || !texpack_wants(w, h, fmt)) return 0;
     if (vram) sync_range(v, w * h * k_tex_bits[fmt] / 8);   // the GPU's copy of VRAM, if newer
     int i = texpack_match(g_mem + v, fmt, w, h);
+    g_hd_tries++;
+    if (i < 0 && g_hd_miss_logged < 16) {   // 0.5.2e: a lead if a texture the pack should replace stays original
+        g_hd_miss_logged++;
+        msr_receipt("texpack: no pack texture for %08X (%ux%u, format %u, %s), though the pack has that size and format (it may be one the pack does not replace)",
+                    (unsigned)v, w, h, fmt, vram ? "VRAM" : "main memory");
+    }
+    if (i >= 0 && !g_hd_ok[i] && g_hd_miss_logged < 16) {
+        g_hd_miss_logged++;
+        msr_receipt("texpack: %s matched but was not uploaded (over the memory limit)", texpack_name(i));
+    }
     if (i < 0 || !g_hd_ok[i]) return 0;
+    g_hd_hits++;
     if (texpack_first_use(i)) msr_receipt("texpack: using %s (%u of %d pack textures used so far)", texpack_name(i), ++g_hd_used, g_hd_n);
     return &g_hd_img[i];
 }
@@ -1339,8 +1355,13 @@ static void cmd_barrier(DkCmdBuf c, DkBarrier m, uint32_t inv) {
 void dkr_hz_report(void) {
     double pics = g_rep_pics ? (double)g_rep_pics : 1.0;
     if (g_ui_mode)
-        msr_receipt("  UI rebind, per picture: %.1f UI and text draws, %.1f shared set rebinds", g_ui_draws / pics, g_ui_rebinds / pics);
-    g_ui_draws = g_ui_rebinds = 0;
+        msr_receipt("  UI rebind, per picture: %.1f UI and text draws, %.1f shared set rebinds; %.1f of the UI draws had an HD texture (HD textures %s), %.1f unlit draws with an HD texture made from VRAM got no rebind",
+                    g_ui_draws / pics, g_ui_rebinds / pics, g_ui_hd_draws / pics, g_hd_on ? "on" : "off", g_ui_hd_skip / pics);
+    g_ui_draws = g_ui_rebinds = g_ui_hd_draws = g_ui_hd_skip = 0;
+    if (g_hd_n)   // 0.5.2e
+        msr_receipt("  HD textures %s: %u texture loads had a pack texture's size and format, %u of them replaced; %u of %d pack textures used so far",
+                    g_hd_on ? "on" : "off", g_hd_tries, g_hd_hits, g_hd_used, g_hd_n);
+    g_hd_tries = g_hd_hits = 0;
     msr_receipt("  waits, texture bindings %s, per picture: %.1f full, %.1f fragments, %.1f primitives, %.1f with no wait; light waits before draws: %.1f fragments, %.1f full (after a copy); %.1f image descriptors written",
                 g_desc_shared ? "Shared" : "Per draw", g_bar_n[DkBarrier_Full] / pics, g_bar_n[DkBarrier_Fragments] / pics, g_bar_n[DkBarrier_Primitives] / pics,
                 g_bar_n[DkBarrier_None] / pics, g_light_frag / pics, g_light_full / pics, g_rep_desc_img / pics);
@@ -2333,15 +2354,20 @@ static int dk_draw(int indexed) {
     int shared = g_desc_shared && g_desc_mem;
     int ui_rebind = 0;
     if (shared && g_ui_mode) {   // 0.5.2d: see g_ui_mode
-        int ui = !((r[0x8F] & 1) && !(r[0x1C6] & 1));
+        int ui = !((r[0x8F] & 1) && !(r[0x1C6] & 1)), hd = 0;
         for (int u = 0; u < 3 && ui; u++) {
             const DkImage* im = tex[u];
             if (!im || !((r[0x80] >> u) & 1)) continue;
             const u8* p = (const u8*)im;
-            if (p < (const u8*)g_tex || p >= (const u8*)(g_tex + MAX_TEX)) ui = 0;   // a target, a snapshot, an HD texture
+            if (g_hd_n && im >= g_hd_img && im < g_hd_img + g_hd_n) {   // 0.5.2e: an HD texture pack's replacement
+                // as the texture it replaces (the same address: main memory or VRAM)
+                u32 v = pica_vaddr(r[k_texregs[u][3]] << 3);
+                if (!v || in_vram(v, 1)) { ui = 0; g_ui_hd_skip++; }
+                else hd = 1;
+            } else if (p < (const u8*)g_tex || p >= (const u8*)(g_tex + MAX_TEX)) ui = 0;   // a target or a snapshot
             else if (in_vram(g_tex[(p - (const u8*)g_tex) / sizeof(Tex)].addr, 1)) ui = 0;
         }
-        if (ui) { g_ui_draws++; ui_rebind = 1; }
+        if (ui) { g_ui_draws++; ui_rebind = 1; if (hd) g_ui_hd_draws++; }
     }
     DkImageDescriptor idesc_tmp[4];
     DkSamplerDescriptor sdesc_tmp[4];
@@ -2739,31 +2765,44 @@ static Surf* img_source_ex(u32 a, u32 n, int force) {
     return src;
 }
 
-// ---- the top screen at the scaler's size ----------------------------------------------------------
+// ---- the screens at the scaler's size ---------------------------------------------------------------
 // A display transfer of a whole scaled 3D render target into a 240 x 400 framebuffer (the game's
 // last step of each eye's picture) also makes the screen-sized picture from the large image, kept
 // per framebuffer address. main_nx.c shows it in place of the framebuffer while that framebuffer's
 // VRAM is still what the transfer wrote (its version), and falls back to the framebuffer otherwise.
-#define HIRES_N 4
+// 0.5.2e: the bottom screen too. ALBW draws it in the same 240 x 400 target as the top screen
+// (run039: one render target, 1F0BB880, for every draw) and sends its first 320 rows to a 240 x 320
+// framebuffer; that transfer shrank the large image to native size, and the bottom screen (where the
+// HD font shows most, stretched 3x on the map page) never had more than the 3DS's pixels.
+#define HIRES_N 6
+#define HIRES_MAX_SCALE 6   // 3x
 static DkMemBlock g_hires_mem;
+static u32 g_hires_slot_size;                   // each image's room in g_hires_mem (the largest scale's)
 static DkImage g_hires_img[HIRES_N];
 static int g_hires_scale;                       // the size the images were set up for
 static volatile u32 g_hires_addr[HIRES_N];
+static u32 g_hires_nw[HIRES_N];                 // 0.5.2e: the screen's native width (400 top, 320 bottom)
 static u32 g_hires_bytes[HIRES_N];   // 0.5.1i: the framebuffer bytes the transfer wrote (its own format)
 // 0.5.1i: why a top screen is shown at native size (run009: 151 of 294 per 5 s, the picture going
 // sharp and soft every few frames, seen as flicker all over the 3D scene)
 enum { HW_NONE, HW_DROPPED, HW_N };
 static u32 g_hires_drop_addr[8];
 static int g_hires_drop_pos;
-static unsigned g_hires_why[HW_N];
+static unsigned g_hires_why[2][HW_N];   // 0.5.2e: per screen (0 top, 1 bottom)
 static unsigned g_hires_drop_logged;
 static u32 g_hires_next;
-static unsigned g_hires_made;
+static unsigned g_hires_made, g_hires_made_b;
+// 0.5.2e: 240 x 320 (bottom screen) display transfers that made no large picture, by reason: not
+// tiled-in linear-out or shrunk, input not a whole 240 x 400 target, no scaled target there, the
+// target's image older than VRAM; and the first few such transfers' words, for the receipt
+enum { HB_FLAGS, HB_INPUT, HB_NOSRC, HB_STALE, HB_N };
+static unsigned g_hires_brefuse[HB_N];
+static unsigned g_hires_blogged;
 static void hires_setup(void) {
     if (g_hires_scale == g_scale) return;
     g_hires_scale = g_scale;
     for (int k = 0; k < HIRES_N; k++) g_hires_addr[k] = 0;
-    if (g_scale == 2) return;
+    if (g_scale == 2 || !g_hires_mem) return;
     DkImageLayoutMaker lm;
     DkImageLayout lay;
     dkImageLayoutMakerDefaults(&lm, g_dev);
@@ -2773,7 +2812,14 @@ static void hires_setup(void) {
     lm.dimensions[1] = 240 * g_scale / 2;
     dkImageLayoutInitialize(&lay, &lm);
     u32 a = dkImageLayoutGetAlignment(&lay), size = ((u32)dkImageLayoutGetSize(&lay) + a - 1) & ~(a - 1);
-    for (int k = 0; k < HIRES_N; k++) IMG_INIT(&g_hires_img[k], &lay, g_hires_mem, k * size);
+    if (size > g_hires_slot_size) {   // never at 3x or below (dkr_init sizes the slots for 3x)
+        static int logged;
+        if (!logged++) msr_receipt("gpu: large screen pictures at %d.%dx need %u KB each, over the %u KB set up; screens stay at native size",
+                    g_scale / 2, g_scale & 1 ? 5 : 0, size >> 10, g_hires_slot_size >> 10);
+        g_hires_scale = 2;
+        return;
+    }
+    for (int k = 0; k < HIRES_N; k++) IMG_INIT(&g_hires_img[k], &lay, g_hires_mem, k * g_hires_slot_size);
 }
 static volatile int g_dump_req;
 static void dump_all(Surf* src, int slot);
@@ -2782,29 +2828,53 @@ static void dump_all(Surf* src, int slot);
 static u32 g_eye_left[4], g_eye_right[4];
 static int eye_has(const u32* set, u32 a) { for (int k = 0; k < 4; k++) if (set[k] == a) return 1; return 0; }
 static void eye_add(u32* set, u32 a) { if (!a || eye_has(set, a)) return; for (int k = 0; k < 4; k++) if (!set[k]) { set[k] = a; return; } }
+static void hires_brefused(const u32* d, int why) {
+    g_hires_brefuse[why]++;
+    if (g_hires_blogged < 4) {
+        static const char* const k_why[HB_N] = {"flags", "input not a whole 240x400 target", "no scaled target there", "target image older than VRAM"};
+        g_hires_blogged++;
+        msr_receipt("gpu: bottom screen transfer with no large picture (%s): in %08X %ux%u, out %08X %ux%u, flags %08X",
+                    k_why[why], (unsigned)d[0], (unsigned)(d[2] & 0xFFFF), (unsigned)(d[2] >> 16), (unsigned)d[1],
+                    (unsigned)(d[3] & 0xFFFF), (unsigned)(d[3] >> 16), (unsigned)d[4]);
+    }
+}
 static void hires_capture(const u32* d, u32 outb) {
-    int right_only = eye_has(g_eye_right, d[1]) && !eye_has(g_eye_left, d[1]);
-    // a whole 240 x 400 picture, not shrunk, tiled in and linear out (flags bits 1 and 5 clear)
-    if (g_scale == 2 || ((d[4] >> 24) & 3) || (d[4] & 0x22) || d[2] != 0x019000F0 || d[3] != 0x019000F0) return;
+    if (g_scale == 2 || !g_hires_mem) return;
+    // 0.5.2e: 240 x 400 out is the top screen, 240 x 320 out the bottom screen (its first 320 rows)
+    int bottom = d[3] == 0x014000F0;
+    if (!bottom && d[3] != 0x019000F0) return;
+    int right_only = !bottom && eye_has(g_eye_right, d[1]) && !eye_has(g_eye_left, d[1]);
+    // a whole 240 x 400 target in, not shrunk, tiled in and linear out (flags bits 1 and 5 clear)
+    if (((d[4] >> 24) & 3) || (d[4] & 0x22)) { if (bottom) hires_brefused(d, HB_FLAGS); return; }
+    if (d[2] != 0x019000F0) { if (bottom) hires_brefused(d, HB_INPUT); return; }
     Surf* src = 0;
     for (int k = 0; k < MAX_SURF; k++) {
         Surf* s = &g_surf[k];
         if (s->used && !s->depth && s->scaled && s->addr == d[0] && s->w == 240 && s->h == 400) { src = s; break; }
     }
-    if (!src || src->cpu_dirty || src->clear_pending) return;
+    if (!src) { if (bottom) hires_brefused(d, HB_NOSRC); return; }
+    if (src->cpu_dirty || src->clear_pending) { if (bottom) hires_brefused(d, HB_STALE); return; }
     if (right_only) { g_hires_skipped++; return; }   // test12c: never shown, not made
     hires_setup();
+    if (g_hires_scale == 2) return;   // hires_setup refused this size
     int slot = -1;
     for (int k = 0; k < HIRES_N; k++) if (g_hires_addr[k] == d[1]) slot = k;
-    if (slot < 0) slot = (int)(g_hires_next++ % HIRES_N);
+    if (slot < 0) {   // a free slot first, then the oldest
+        for (int k = 0; k < HIRES_N && slot < 0; k++) if (!g_hires_addr[k]) slot = k;
+        if (slot < 0) slot = (int)(g_hires_next++ % HIRES_N);
+    }
     g_hires_addr[slot] = 0;   // not valid while it is redone
-    u32 q[16] = {d[4] & 1};
+    u32 nw = bottom ? 320 : 400;
+    // q[0].y: the picture's width at the scaler's size (vram_ops.inc k_hires), the screen's rows of the target
+    u32 q[16] = {d[4] & 1, nw * g_scale / 2};
     q[12] = src->sw; q[13] = src->sh;
     kernel(K_HIRES, q, src->sw * src->sh, &src->img, &g_hires_img[slot]);
-    if (g_dump_req) dump_all(src, slot);
+    if (g_dump_req && !bottom) dump_all(src, slot);
     g_hires_addr[slot] = d[1];
     g_hires_bytes[slot] = outb;
-    g_hires_made++;
+    g_hires_nw[slot] = nw;
+    if (bottom) g_hires_made_b++;
+    else g_hires_made++;
 }
 // Anything else written into a framebuffer (exactly its bytes: test 18 compared 4 KB page versions,
 // and the framebuffer shares a page with the render target after it, cleared every frame, so the
@@ -2823,8 +2893,8 @@ static void hires_written(u32 a, u32 n) {
             g_hires_drop_pos = (g_hires_drop_pos + 1) & 7;
             if (g_hires_drop_logged < 30) {
                 g_hires_drop_logged++;
-                msr_receipt("gpu: large top screen picture of %08X dropped: %u bytes written at %+d from it (the picture's %u bytes)",
-                            (unsigned)f, (unsigned)n, (int)(a - f), (unsigned)fb);
+                msr_receipt("gpu: large %s screen picture of %08X dropped: %u bytes written at %+d from it (the picture's %u bytes)",
+                            g_hires_nw[k] == 320 ? "bottom" : "top", (unsigned)f, (unsigned)n, (int)(a - f), (unsigned)fb);
             }
         }
     }
@@ -2876,29 +2946,41 @@ static void dump_all(Surf* src, int slot) {
         if (h->tex_h) dump_image(&h->tex, h->tw * h->sh / h->rows, h->tex_h * h->sh / h->rows, nm);
     }
 }
-// main_nx.c: the large picture for the top screen's framebuffer at addr, if there is a current one.
-int dkr_hires_top(u32 addr, DkImage** img, u32* w, u32* h) {
+// main_nx.c: the large picture for a screen's framebuffer at addr (screen 0 top, 1 bottom), if there
+// is a current one. Its size: the screen's (400 or 320 x 240) at the scaler's size.
+int dkr_hires_screen(int screen, u32 addr, DkImage** img, u32* w, u32* h) {
     if (g_hires_scale == 2 || g_scale != g_hires_scale) return 0;
+    u32 nw = screen ? 320 : 400;
     for (int k = 0; k < HIRES_N; k++)
-        if (g_hires_addr[k] == addr) {
+        if (g_hires_addr[k] == addr && g_hires_nw[k] == nw) {
             *img = &g_hires_img[k];
-            *w = 400 * g_hires_scale / 2;
+            *w = nw * g_hires_scale / 2;
             *h = 240 * g_hires_scale / 2;
             return 1;
         }
     int why = HW_NONE;
     for (int k = 0; k < 8; k++)
         if (g_hires_drop_addr[k] == addr) why = HW_DROPPED;
-    g_hires_why[why]++;
+    g_hires_why[screen ? 1 : 0][why]++;
     return 0;
 }
-// 0.5.1i: why native pictures were shown, for the receipt (per report)
-void dkr_hires_why(unsigned out[2]) {
-    out[0] = g_hires_why[HW_NONE];
-    out[1] = g_hires_why[HW_DROPPED];
-    for (int k = 0; k < HW_N; k++) g_hires_why[k] = 0;
+int dkr_hires_top(u32 addr, DkImage** img, u32* w, u32* h) { return dkr_hires_screen(0, addr, img, w, h); }
+// 0.5.1i: why native pictures were shown, for the receipt (per report); 0.5.2e: per screen
+void dkr_hires_why_screen(int screen, unsigned out[2]) {
+    int s = screen ? 1 : 0;
+    out[0] = g_hires_why[s][HW_NONE];
+    out[1] = g_hires_why[s][HW_DROPPED];
+    for (int k = 0; k < HW_N; k++) g_hires_why[s][k] = 0;
 }
+void dkr_hires_why(unsigned out[2]) { dkr_hires_why_screen(0, out); }
 unsigned dkr_hires_count(void) { unsigned n = g_hires_made; g_hires_made = 0; return n; }
+// 0.5.2e: bottom screen large pictures made, and bottom screen transfers that made none (by reason)
+unsigned dkr_hires_count_bottom(unsigned refused[4]) {
+    unsigned n = g_hires_made_b;
+    g_hires_made_b = 0;
+    for (int k = 0; k < HB_N; k++) { refused[k] = g_hires_brefuse[k]; g_hires_brefuse[k] = 0; }
+    return n;
+}
 
 // GX commands on VRAM, done on the GPU (pica_gx_hook): see hle_hid_gsp.c for the command words.
 static const u32 k_fb_bytes[8] = {4, 3, 2, 2, 2, 4, 4, 4};
@@ -3817,12 +3899,28 @@ void dkr_init(DkDevice dev, DkQueue q, Mutex* qlock) {
     dkMemBlockMakerDefaults(&mm, dev, IMG_SIZE);
     mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
     g_img = dkMemBlockCreate(&mm);
-    dkMemBlockMakerDefaults(&mm, dev, 8u << 20);   // the scaler's top screen pictures: 4 at 800 x 480 at most
+    {   // the scaler's screen pictures: HIRES_N of them, each with room for 3x (1200 x 720; 0.5.2e)
+        DkImageLayoutMaker lm;
+        DkImageLayout lay;
+        dkImageLayoutMakerDefaults(&lm, dev);
+        lm.flags = DkImageFlags_UsageLoadStore | DkImageFlags_Usage2DEngine;
+        lm.format = DkImageFormat_RGBA8_Unorm;
+        lm.dimensions[0] = 400 * HIRES_MAX_SCALE / 2;
+        lm.dimensions[1] = 240 * HIRES_MAX_SCALE / 2;
+        dkImageLayoutInitialize(&lay, &lm);
+        u32 a = dkImageLayoutGetAlignment(&lay);
+        g_hires_slot_size = ((u32)dkImageLayoutGetSize(&lay) + a - 1) & ~(a - 1);
+        u32 total = (HIRES_N * g_hires_slot_size + DK_MEMBLOCK_ALIGNMENT - 1) & ~(u32)(DK_MEMBLOCK_ALIGNMENT - 1);
+        dkMemBlockMakerDefaults(&mm, dev, total);
+    }
     mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
     g_hires_mem = dkMemBlockCreate(&mm);
     dkMemBlockMakerDefaults(&mm, dev, SHADOW_N * SHADOW_SLOT);   // textures copied out of scaled targets
     mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
     g_shadow_mem = dkMemBlockCreate(&mm);
+    if (!g_hires_mem || !g_shadow_mem)   // 0.5.2e: sized for 3x now (hires 6 slots, snapshots 60 MB)
+        msr_receipt("gpu: not enough graphics memory for the scaler's %s; those stay at native size",
+                    !g_hires_mem && !g_shadow_mem ? "screen pictures and texture copies" : !g_hires_mem ? "screen pictures" : "texture copies");
 
     dkMemBlockMakerDefaults(&mm, dev, CMD_SIZE);
     mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;

@@ -276,15 +276,19 @@ void k_load(uint gid) {
     IMG_WRITE(X, Y, px_decode(addr + tiled_index(x, y, w) * fb_bpp(fmt), fmt));
 }
 
-// ---- The top screen at the scaler's size, straight from the render target image (bound as the
-// source) that a display transfer just sent to the framebuffer: q[0].x = 1 for a flipped transfer;
-// q[3] = the image's size (240 s x 400 s). Writes the dst image, 400 s x 240 s, its row 0 the
-// bottom of the screen like the screens main_nx.c shows (k_screen's row order). One pixel each.
+// ---- A screen at the scaler's size, straight from the render target image (bound as the source)
+// that a display transfer just sent to the framebuffer: q[0].x = 1 for a flipped transfer; q[0].y =
+// the screen's width at the scaler's size (0: the whole target, 400 s; 0.5.2e: 320 s for the bottom
+// screen, the transfer's first 320 of the target's 400 rows); q[3] = the image's size (240 s x
+// 400 s). Writes the dst image, OW x 240 s (from its corner), its row 0 the bottom of the screen
+// like the screens main_nx.c shows (k_screen's row order). One pixel each.
+// Memory row y of the target is image row ih - 1 - y (k_load); a transfer of OW rows sends memory
+// rows 0 .. OW - 1, flipped ones in reverse.
 void k_hires(uint gid) {
-    uint iw = q[3].x, ih = q[3].y, OW = ih, OH = iw;
+    uint iw = q[3].x, ih = q[3].y, OW = q[0].y != 0u ? q[0].y : ih, OH = iw;
     if (gid >= OW * OH) return;
     uint R = udiv(gid, OW), X = gid - R * OW;   // output row (bottom first) and column
-    uint c = IMG_READ(R, q[0].x != 0u ? X : ih - 1u - X);
+    uint c = IMG_READ(R, q[0].x != 0u ? ih - OW + X : ih - 1u - X);
     IMG_WRITE(X, R, c | 0xFF000000u);
 }
 

@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-19 (0.5.2d).
+on 2026-12-20 (0.5.2e, not yet tested on the Switch).
 
 ## What this is
 
@@ -511,9 +511,46 @@ read. Plain Shared, UI own set and rebind all are gone. The 5 s report's "UI reb
 draws and rebinds per picture. Note: an outside clock tool (sys-clk's temporary override) raised the
 clocks in run034; the port changes clocks only through its menu, and logs every change.
 
+### 0.5.2e: HD textures (run039)
+
+Alec: "there are issues with the hd textures both not rendering correctly, AND reintroducing the
+flicker when turned on." run039 (0.5.2d, HD on from 15 s, 3D screen resolution 1.5x, CPU 1224 / GPU
+460 / memory 1331 MHz) and three album clips:
+- Flicker: the map and items page showed the rupee count red, the B sword missing and the Gear and
+  Items tabs dark for single frames. The pack replaces exactly those textures (font 512x1024 format 11,
+  HUD icons format 4 and 13). The 0.5.2d UI test only accepted pointers into g_tex, so a draw with an
+  HD texture got no rebind
+- Low resolution: 37 of 331 pack textures matched, so they were drawn. Every draw goes to one 240x400
+  target (1F0BB880) at the scaler's size; the top screen is shown from the large picture (k_hires),
+  but the bottom screen's transfer (first 320 rows to a 240x320 framebuffer) shrank it to 320x240,
+  shown stretched (3x on the map page). The scaler also stopped at 2x, under the pack's 3x
+- Unexplained, likely not related: the 61 s report's clocks (CPU 1785, GPU 76) with a 1.7 s freeze
+  (frame 3159) and no port clock change logged; guess: the system or sys-clk for a moment
+
+0.5.2e:
+- dk_draw's UI test: an HD image (g_hd_img) counts as the texture it replaces: rebind when its PICA
+  address is in main memory (lighting off still required). The UI rebind line adds UI draws with an
+  HD texture and unlit HD draws from VRAM that got none
+- hires_capture also takes 240x320 transfers (bottom screen) from the whole 240x400 scaled target;
+  k_hires has q[0].y = the picture's width at the scaler's size (0 = whole target, as before), reading
+  the transfer's rows. dkr_hires_screen(screen, ...) in main_nx.c shows the bottom screen (layout and
+  minimap) from it, with the same 30-in-a-row hold as the top. A new receipt line "bottom screen at
+  the larger size" gives made, shown, native and why, plus bottom transfers that made none by reason;
+  the first 4 such transfers are logged with their words. HIRES_N 6, free slots first
+- HD receipt lines: "texpack: no pack texture for ..." (first 16 texture loads with a pack texture's
+  size and format but no hash match, or a match over the memory limit) and a 5 s line "HD textures
+  on/off: N texture loads had a pack texture's size and format, M of them replaced"
+- 3D screen resolution adds 2.5x and 3x (g_scale 5 and 6). Screen picture slots sized for 3x at boot
+  (HIRES_MAX_SCALE), snapshot slots 10 MB (SHADOW_SLOT). Default stays as saved (Alec plays at 1.5x)
+- Not compiled with devkitPro; checked with gcc -fsyntax-only against 0.5.2d. vram_ops.inc changed:
+  mkshaders.py rebuilds it in local_build.sh
+
 ## Next step
 
-Speed on Shared (UI rebind) at stock clocks (1020 / 307 handheld). Get one run over the busy spots
+Alec's run of 0.5.2e with HD on: the UI rebind line's HD counts, the bottom screen line (if bottom
+screen transfers made no large picture, its reasons and the logged transfer words say why), the
+flicker on the map/items page, and speed at 2.5x and 3x if he tries them. Then: speed on Shared (UI
+rebind) at stock clocks (1020 / 307 handheld). Get one run over the busy spots
 (water, crowded overworld) with sys-clk off or at stock, and build from its numbers: GPU time per draw,
 recording time per draw, the CPU split, late pictures. Known before: run022's split (GPU draws 43%,
 recording draws 22%, reading command lists 10%, screen steps 9%), and busy scenes GPU bound. Check the
