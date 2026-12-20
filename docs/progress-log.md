@@ -2,6 +2,19 @@
 
 Newest first.
 
+## 2026-12-19: 0.5.2a, fixed texture and own slots (run031)
+
+- run031 (0.5.1z, CPU 1224 MHz, GPU 460 MHz, file select, no crash): controls wrong on screen in 13 of
+  18 replays (3 usable checks, 1 unusable); flat UI right in 24 of 24 (4 checks): CAUSE, rows #10, #13,
+  #17 (with #13 ruled out in run030, #10 or #17); draw settings wrong in 15 of 24: rows #16, #18, #19
+  ruled out; native size wrong in 15 of 18: row #24 ruled out; all waits 1 of 6 on screen on its one
+  usable check (the other's reference did not match itself): rows #11, #12 ruled out on thin evidence.
+  The crash fix held: at most 2302 gpfifo entries in one replay, 3 to 6 waits added per check
+- 0.5.2a: plan control, fixed texture (SV_TEXCONST: UI draws read g_tex_stand, an 8x8 texture nothing
+  writes, through the usual slots), own slots (SV_OWNSLOT: each UI texture kept in one fixed slot of the
+  top DESC_OWN_N, the candidate fix for #17), four rounds; chk_ui_writes logs the textures UI draws read
+  that the same picture wrote, by what and when
+
 ## 2026-12-19: 0.5.1z, the suspect test again with the crash moved last (run030)
 
 - run030 (0.5.1y, CPU 1224 MHz, GPU 460 MHz, file select screen): 5 of 15 checks ran. Control and flat

@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-19 (0.5.1z).
+on 2026-12-19 (0.5.2a).
 
 ## What this is
 
@@ -375,21 +375,21 @@ attached (hz_access logs it whenever ds is bound), not that depth is tested or w
 | 7 | Overwrites of memory the GPU still needs | Ruled out | guard 0 hits |
 | 8 | Several submits per picture | Ruled out | idle each submit, 0.5.1s |
 | 9 | Eye reuse, skip unseen work, HD textures | Ruled out | off |
-| 10 | Letter texture contents | Open | run030: flat UI matched once, but so did the one control. 0.5.1z: flat UI x4 |
-| 11 | VRAM conversion jobs | Open | run030: the all-waits check crashed the GPU (2359-0001). 0.5.1z: all waits last |
-| 12 | Render target clears and switches | Open | as #11 |
+| 10 | Letter texture contents | CAUSE (with #17) | run031: flat UI right 24 of 24, controls wrong 13 of 18. 0.5.2a: fixed texture splits #10 from #17 |
+| 11 | VRAM conversion jobs | Ruled out (thin) | run031: all waits 1 of 6 wrong on screen, one usable check |
+| 12 | Render target clears and switches | Ruled out (thin) | as #11 |
 | 13 | Light tables image | Ruled out | run030 check 5: stand-in still differed 4 of 6, on screen |
 | 14 | Depth test | Ruled out | run030 check 3: off for UI, still differed 6 of 6 ("ile") |
 | 15 | Stencil test | Ruled out | run030 check 3, same |
-| 16 | Draw settings skipped by kept draw states | Open | run030 check 2: screen right 6 of 6, one VRAM block off screen differed; control also right. 0.5.1z: x4 |
-| 17 | Texture handles | Open | as #10 |
-| 18 | Scissor and viewport | Open | as #16 |
-| 19 | Blend and color write | Open | as #16 |
+| 16 | Draw settings skipped by kept draw states | Ruled out | run031: still wrong 15 of 24 on screen |
+| 17 | Texture handles (how a draw finds its texture) | CAUSE (with #10) | as #10. 0.5.2a: own slots, the candidate fix |
+| 18 | Scissor and viewport | Ruled out | as #16 |
+| 19 | Blend and color write | Ruled out | as #16 |
 | 20 | Alpha test | Ruled out | its values travel with #1 |
 | 21 | Stale caches of any kind | Ruled out | 0.5.1s |
 | 22 | Pixel shader code changing in use | Ruled out | compiled shaders are append-only |
 | 23 | The game itself | Ruled out | Per draw never flickers |
-| 24 | Resolution scaler | Not checked | run030 did not reach it. 0.5.1z: native-size controls |
+| 24 | Resolution scaler | Ruled out | run031: native size still wrong 15 of 18 |
 | 25 | deko3d's own waits | Not testable directly | what is left if every other row is ruled out |
 
 0.5.1y (to be uploaded): the suspect test replaces the rotation (rot_picture, at the end of dk_pica.c).
@@ -429,8 +429,24 @@ Replay queue: chk_replay waits for the GPU when entries since it was last idle w
 the waits added; msr_log_pump runs before and after each check's replays (log.c: g_pump_lock). If the
 all-waits checks still crash with this, it is the GPU-fault path: the receipt names the check and its counts.
 
+run031 (0.5.1z, no crash): controls wrong on screen 13 of 18; flat UI right 24 of 24 (CAUSE: what UI
+and text draws read from their textures); draw settings, native size ruled out; all waits ruled out on one
+usable check. Light tables were ruled out in run030, so #10 (contents) or #17 (finding the texture) is left.
+Earlier captures (wrong textures: red blobs, gameplay picture in UI pieces) lean to #17, not proven.
+
+0.5.2a (to be uploaded): plan control, fixed texture, own slots, four rounds (12 checks, about 3 minutes).
+SV_TEXCONST: UI draws' enabled units get g_tex_stand's descriptor (8x8 RGBA8, never written) through the
+normal fresh slots. SV_OWNSLOT: UI draws' 4 descriptors go to own_slot (top DESC_OWN_N = 1024 slots, kept by
+content, written once with g_desc_inval; the table starts over with flush(1) at 3/4 and marks a recording
+unusable); DESC_SEG_N shrank to (65536 - 1024) / 4. chk_ui_writes: per check, the textures UI draws read
+that the same picture wrote, with the writer kind and when (before, between, after the UI reads).
+
 ## Next step
 
+0.5.2a: fixed texture RIGHT means #10: fix the write the chk_ui_writes lines name. Still wrong means #17:
+if own slots FIXED it, the next build puts own slots on UI draws in normal play (Shared), judged by Alec's
+eyes and late pictures against Per draw. If own slots did not fix it, look at how the handles reach the
+draw (dkCmdBufBindTextures writes them into the driver constant buffer with LoadConstbufData).
 Read the "suspects: test N" lines (they survive a crash) and the verdicts. Controls must differ on screen
 for any verdict to count. A row marked CAUSE: build the fix around that change (only for the draws that
 need it) and confirm with Alec's eyes. If the all-waits checks crash again, resolve the addresses with the

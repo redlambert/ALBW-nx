@@ -172,13 +172,21 @@ static void xfer_post(void);
 // recording) and replays it against the full-wait reference: a change that makes every replay right
 // while the unchanged pictures keep differing names the cause; one that still differs is ruled out.
 // The rows are the numbered suspects in docs/handoff.md.
-enum { SV_NONE, SV_CTRL, SV_REBIND, SV_NODEPTH, SV_FLAT, SV_LUT, SV_WAITS, SV_NATIVE, SV_KINDS };
+// 0.5.2a: run031 named flat UI (no textures on UI and text draws) as the cause: 0 of 24 replays wrong,
+// controls 13 of 18. Two tests split what in a UI draw's texture read goes wrong: SV_TEXCONST (UI draws
+// read one stand-in texture nothing writes, through the usual slots: right means the textures' contents,
+// row #10; still wrong means how the draw finds its texture, row #17) and SV_OWNSLOT (each UI texture
+// keeps one fixed slot instead of a new one every draw: the candidate fix for #17).
+enum { SV_NONE, SV_CTRL, SV_REBIND, SV_NODEPTH, SV_FLAT, SV_LUT, SV_WAITS, SV_NATIVE, SV_TEXCONST, SV_OWNSLOT, SV_KINDS };
 static int g_sv;   // the change for the picture being recorded (and its check), 0 none
 #define SV(v) (g_chk_rec && g_sv == (v))
 static unsigned g_sv_ui_n, g_sv_ui_depth, g_sv_ui_dwrite, g_sv_ui_stencil, g_sv_ui_flat, g_sv_ui_nodepth, g_sv_lut_swaps;
 static DkDepthStencilState g_last_dss;   // what the GPU has bound now (a kept draw state binds nothing)
 static int g_dss_have;
 static DkImage g_lut_stand;   // SV_LUT: an image of the light tables' size that nothing ever writes
+static DkImage g_tex_stand;   // 0.5.2a SV_TEXCONST: an 8x8 RGBA8 texture that nothing ever writes
+static unsigned g_sv_texc_n, g_sv_own_n, g_sv_own_new;   // 0.5.2a: UI units given the stand-in; UI draws on own slots, own slots written
+static void chk_ui_writes(void);   // 0.5.2a
 // the suspect test's plan, names and state (driven by rot_picture, at the end of this file)
 #define SW_GAP_NS 12000000000ull
 #define SW_SCALE_SETTLE_NS 5000000000ull
@@ -186,18 +194,20 @@ static DkImage g_lut_stand;   // SV_LUT: an image of the light tables' size that
 // faulted (deko3d error 2359-0001) as test 6 "all waits" began. So: four rounds of control, draw
 // settings and flat UI, three controls at native size, and the all-waits checks last of all, so a
 // crash there costs no other result.
-static const u8 k_sw_plan[] = {SV_CTRL, SV_REBIND, SV_FLAT,
-                               SV_CTRL, SV_REBIND, SV_FLAT,
-                               SV_CTRL, SV_REBIND, SV_FLAT,
-                               SV_CTRL, SV_REBIND, SV_FLAT,
-                               SV_NATIVE, SV_NATIVE, SV_NATIVE,
-                               SV_WAITS, SV_WAITS};
+// 0.5.2a: run031 ruled out draw settings, native size and (on one usable check) all waits; flat UI
+// came out right every time. Now four rounds of control, fixed texture and own slots.
+static const u8 k_sw_plan[] = {SV_CTRL, SV_TEXCONST, SV_OWNSLOT,
+                               SV_CTRL, SV_TEXCONST, SV_OWNSLOT,
+                               SV_CTRL, SV_TEXCONST, SV_OWNSLOT,
+                               SV_CTRL, SV_TEXCONST, SV_OWNSLOT};
 #define SW_N ((int)sizeof k_sw_plan)
-static const char* const k_sv_short[SV_KINDS] = {"none", "control", "draw settings", "no depth/stencil", "flat UI", "light tables", "all waits", "native size"};
+static const char* const k_sv_short[SV_KINDS] = {"none", "control", "draw settings", "no depth/stencil", "flat UI", "light tables", "all waits", "native size",
+    "fixed texture", "own slots"};
 static const char* const k_sv_long[SV_KINDS] = {"none", "nothing changed (control)", "every draw setting derived and bound again on every draw",
     "depth and stencil off for UI and text draws", "UI and text drawn in flat color, no texture", "unlit draws given a stand-in for the light tables",
-    "the waits around VRAM jobs, uploads and clears always issued", "native size, nothing changed"};
-static const char* const k_sv_rows[SV_KINDS] = {"", "baseline", "#16 #18 #19", "#14 #15", "#10 #13 #17", "#13", "#11 #12", "#24"};
+    "the waits around VRAM jobs, uploads and clears always issued", "native size, nothing changed",
+    "UI and text draws read one stand-in texture that nothing writes, through the usual slots", "each UI and text texture kept in one fixed slot"};
+static const char* const k_sv_rows[SV_KINDS] = {"", "baseline", "#16 #18 #19", "#14 #15", "#10 #13 #17", "#13", "#11 #12", "#24", "#10 or #17", "#17 (fix)"};
 static int g_sw_i, g_sw_wait_check, g_sw_scale0;
 static int g_sw_res[SW_N];   // differing replays of each check, -1 no usable result
 static int g_sw_scr[SW_N];   // 0.5.1z: of those, replays where a colour render target (or its VRAM copy) differed
@@ -540,7 +550,8 @@ void dkr_set_draw_opts(int shared_desc, int state_cache);   // after the A/B cod
 #define DESC_SMP_N 4096
 #define SMP_TAB 8192
 #define DESC_SEGS 4
-#define DESC_SEG_N (DESC_IMG_N / DESC_SEGS)
+#define DESC_OWN_N 1024   // 0.5.2a: the top slots, kept for SV_OWNSLOT (one fixed slot per UI texture)
+#define DESC_SEG_N ((DESC_IMG_N - DESC_OWN_N) / DESC_SEGS)
 static DkMemBlock g_desc_mem;
 static u8* g_desc_cpu;
 static u32 g_desc_img_pos, g_desc_seg, g_desc_seg_end = DESC_SEG_N, g_smp_n;
@@ -2967,6 +2978,39 @@ static u32 desc_img_put(const DkImageDescriptor* d) {
     g_rep_desc_img++;   // 0.5.1u: per picture in the receipt
     return g_desc_img_pos++;
 }
+// 0.5.2a: SV_OWNSLOT. A UI texture's descriptor gets one slot in the top DESC_OWN_N, kept by content, so
+// UI draws reading the same texture use the same handle every time. A new slot is written once (with
+// the descriptor cache refreshed before the draw); the table starts over with the GPU idle when 3/4
+// full, which makes a check's recording unusable (its earlier entries read the old slots).
+typedef struct { u8 d[sizeof(DkImageDescriptor)]; u8 used; } OwnSlot;
+static OwnSlot g_own[DESC_OWN_N];
+static u32 g_own_n;
+static u32 own_slot(const DkImageDescriptor* d) {
+    const u8* b = (const u8*)d;
+    u32 h = 2166136261u;
+    for (u32 k = 0; k < sizeof *d; k++) h = (h ^ b[k]) * 16777619u;
+    for (u32 p = h % DESC_OWN_N, tries = 0; tries < DESC_OWN_N; p = (p + 1) % DESC_OWN_N, tries++) {
+        OwnSlot* o = &g_own[p];
+        if (o->used && !memcmp(o->d, d, sizeof *d)) return DESC_IMG_N - DESC_OWN_N + p;
+        if (o->used) continue;
+        if (g_own_n >= DESC_OWN_N * 3 / 4) {
+            flush(1);
+            memset(g_own, 0, sizeof g_own);
+            g_own_n = 0;
+            if (g_chk_rec && !g_chk_bad) { g_chk_bad = 1; g_chk_why = "the fixed slots started over"; }
+            msr_receipt("descriptors: the fixed UI slots were full and started over");
+            return own_slot(d);
+        }
+        memcpy(o->d, d, sizeof *d);
+        o->used = 1;
+        g_own_n++;
+        memcpy(g_desc_cpu + (DESC_IMG_N - DESC_OWN_N + p) * sizeof(DkImageDescriptor), d, sizeof *d);
+        g_desc_inval = 1;   // never read before, but the cache may hold its line
+        g_sv_own_new++;
+        return DESC_IMG_N - DESC_OWN_N + p;
+    }
+    return desc_img_put(d);   // not reached (the table starts over at 3/4)
+}
 // The sampler's slot, kept by content; -1 when the table is full (the draw then binds a set of its own).
 static int desc_smp_get(const DkSamplerDescriptor* d) {
     const u8* b = (const u8*)d;
@@ -3361,6 +3405,19 @@ static int dk_draw(int indexed) {
         sampler_desc(&sdesc[u], &smp);
     }
 
+    // 0.5.2a: the suspect test's texture changes, UI and text draws only, Shared only
+    int sv_ui = shared && !vals_same && (SV(SV_TEXCONST) || SV(SV_OWNSLOT)) &&
+                draw_cat(tex, r[0x80] & 7, (r[0x8F] & 1) && !(r[0x1C6] & 1)) == CAT_UI;
+    if (sv_ui && SV(SV_TEXCONST)) {
+        for (int u = 0; u < 3; u++) {
+            if (!tex[u] || !((r[0x80] >> u) & 1)) continue;
+            image_desc(&idesc[u], &g_tex_stand);
+            g_sv_texc_n++;
+        }
+    }
+    int own = sv_ui && SV(SV_OWNSLOT);
+    if (own) g_sv_own_n++;
+
     // 0.5.1w: fix 3's uniform memory, taken here: taking ring memory may submit the list, which must
     // not happen once phase C has bound the target
     u32 fresh_uo = shared && g_fresh_ubo ? dyn_alloc(VS_UBO_SIZE + FS_UBO_SIZE + ((FSC_UBO_SIZE + 255) & ~255u), 256) : ~0u;
@@ -3380,7 +3437,7 @@ static int dk_draw(int indexed) {
             }
             sslot[u] = (u32)sl;
         }
-        for (int u = 0; u < 4; u++) islot[u] = desc_img_put(&idesc[u]);
+        for (int u = 0; u < 4; u++) islot[u] = own ? own_slot(&idesc[u]) : desc_img_put(&idesc[u]);   // 0.5.2a: own
         g_desc_written += 4;
         if (g_dk_rules) { g_desc_inval = 1; g_dkr_desc++; }   // 0.5.1x: new descriptors, the caches refreshed before the draw
     }
@@ -4967,6 +5024,15 @@ void dkr_init(DkDevice dev, DkQueue q, Mutex* qlock) {
     dkImageLayoutInitialize(&lay, &lm);
     IMG_INIT(&g_lut_img, &lay, g_img, img_alloc(&lay));
     IMG_INIT(&g_lut_stand, &lay, g_img, img_alloc(&lay));   // 0.5.1y: never written
+    {   // 0.5.2a: SV_TEXCONST's stand-in texture, never written
+        DkImageLayout tl;
+        dkImageLayoutMakerDefaults(&lm, dev);
+        lm.format = DkImageFormat_RGBA8_Unorm;
+        lm.dimensions[0] = 8;
+        lm.dimensions[1] = 8;
+        dkImageLayoutInitialize(&tl, &lm);
+        IMG_INIT(&g_tex_stand, &tl, g_img, img_alloc(&tl));
+    }
     g_img_floor = g_img_pos;   // render targets go after the lighting tables
 
     pica_draw_hook = dk_draw_timed;
@@ -5793,6 +5859,55 @@ static void chk_save_note(void) {
     }
     msr_receipt("%s", t);
 }
+// 0.5.2a: for row #10, the textures the recorded picture's UI and text draws read that something in the
+// same picture also wrote: what wrote each, and whether the write came before or after the UI reads.
+static void chk_ui_writes(void) {
+    enum { UW_N = 64 };
+    const DkImage* img[UW_N];
+    u32 first_read[UW_N], last_read[UW_N];
+    int n = 0;
+    for (u32 i = 0; i + 1 < g_chk_n; i++) {
+        ChkEnt* e = &g_chk_ent[i];
+        if (e->draw < 0 || e->cat != CAT_UI) continue;
+        for (int k = 0; k < e->nacc; k++) {
+            if (e->acc_w[k]) continue;
+            int j = 0;
+            while (j < n && img[j] != e->acc_img[k]) j++;
+            if (j == n) {
+                if (n >= UW_N) continue;
+                img[n] = e->acc_img[k];
+                first_read[n] = i;
+                n++;
+            }
+            last_read[j] = i;
+        }
+    }
+    int written = 0, before = 0, between = 0, after = 0, shown = 0;
+    for (int j = 0; j < n; j++) {
+        int hit = 0;
+        for (u32 i = 0; i + 1 < g_chk_n; i++) {
+            ChkEnt* e = &g_chk_ent[i];
+            for (int k = 0; k < e->nacc; k++) {
+                if (!e->acc_w[k] || e->acc_img[k] != img[j]) continue;
+                hit = 1;
+                const char* when = i < first_read[j] ? "before the UI reads" : i > last_read[j] ? "after the UI reads" : "between UI reads";
+                if (i < first_read[j]) before++;
+                else if (i > last_read[j]) after++;
+                else between++;
+                if (shown < 12) {
+                    char nm[96];
+                    hz_name(img[j], nm, sizeof nm);
+                    msr_receipt("check:   UI texture %s written by a %s at step %u, %s (read at steps %u to %u)",
+                                nm, k_hz_kind[e->acc_kind[k] & 3], i, when, first_read[j], last_read[j]);
+                    shown++;
+                }
+            }
+        }
+        written += hit;
+    }
+    msr_receipt("check: the UI and text draws read %d textures%s; %d of them were written in the same picture (writes: %d before the UI reads, %d between them, %d after)",
+                n, n >= UW_N ? " (or more)" : "", written, before, between, after);
+}
 static void chk_run(void) {
     u64 t0 = armGetSystemTick();
     int save_right = 0;   // 0.5.1x
@@ -5845,8 +5960,11 @@ static void chk_run(void) {
         chk_fix_text(fixtxt, sizeof fixtxt);
         msr_receipt("check: the picture has %d UI and text draws, %d layer passes, %d other draws; fix on: %s", cats[0], cats[1], cats[2], fixtxt);
         if (g_rot_state == 1)   // 0.5.1y
-            msr_receipt("check: suspect test %d of %d: %s; the UI and text draws recorded: %u, depth test on (not Always) in %u, depth writes in %u, stencil in %u; changed: %u flat, %u without depth and stencil, %u unlit draws with the stand-in light tables",
-                        g_sw_i + 1, SW_N, k_sv_long[g_sv], g_sv_ui_n, g_sv_ui_depth, g_sv_ui_dwrite, g_sv_ui_stencil, g_sv_ui_flat, g_sv_ui_nodepth, g_sv_lut_swaps);
+        {
+            msr_receipt("check: suspect test %d of %d: %s; the UI and text draws recorded: %u, depth test on (not Always) in %u, depth writes in %u, stencil in %u; changed: %u texture units given the stand-in, %u draws on fixed slots (%u slots written)",
+                        g_sw_i + 1, SW_N, k_sv_long[g_sv], g_sv_ui_n, g_sv_ui_depth, g_sv_ui_dwrite, g_sv_ui_stencil, g_sv_texc_n, g_sv_own_n, g_sv_own_new);
+            chk_ui_writes();   // 0.5.2a
+        }
         if (g_rot_state == 1) rot_check_result(hits, scr);   // 0.5.1w: the rotation's turn gets the result, no grid
         if (!diff) {
             msr_receipt("check: the picture as recorded matched the reference in %d replays (%u MB written by the picture)", CHK_RUNS, written * (CHK_BLK >> 10) >> 10);
@@ -5947,6 +6065,7 @@ static void chk_latch(void) {
     if (!req) return;   // 0.5.1w: checks run only when the rotation asks, twice in each Shared turn
     g_gap_skip = 2;
     g_sv_ui_n = g_sv_ui_depth = g_sv_ui_dwrite = g_sv_ui_stencil = g_sv_ui_flat = g_sv_ui_nodepth = g_sv_lut_swaps = 0;   // 0.5.1y
+    g_sv_texc_n = g_sv_own_n = g_sv_own_new = 0;   // 0.5.2a
     chk_start();
     return;
     u64 now = armTicksToNs(armGetSystemTick());
@@ -6027,11 +6146,26 @@ static void sw_verdicts(void) {
     for (int v = SV_REBIND; v < SV_KINDS; v++) {
         if (v == SV_NATIVE) continue;
         const char* verdict = !chk[v] ? "NO RESULT (no usable check)" : dif[v] ? "RULED OUT (still differed)" : base ? "CAUSE: every replay came out right with this change" : "matched, but so did every control";
-        if (v == SV_NODEPTH || v == SV_LUT) continue;   // 0.5.1z: not in the plan (ruled out in run030)
+        if (!chk[v] && !bad[v]) continue;   // 0.5.2a: not in this plan
+        if (v == SV_TEXCONST) {
+            const char* t = !chk[v] ? "NO RESULT (no usable check)" : !base ? "matched, but so did every control" :
+                            dif[v] ? "STILL WRONG with a texture nothing writes: the cause is how the draw finds its texture (row #17)" :
+                                     "RIGHT every time: the cause is the textures' contents (row #10)";
+            msr_receipt("suspects: %s, rows %s: %s; %d usable checks, %d of %d replays differed on screen, %d only elsewhere, %d could not be used",
+                        k_sv_long[v], k_sv_rows[v], t, chk[v], dif[v], rep[v], oth[v], bad[v]);
+            continue;
+        }
+        if (v == SV_OWNSLOT) {
+            const char* t = !chk[v] ? "NO RESULT (no usable check)" : !base ? "matched, but so did every control" :
+                            dif[v] ? "did NOT fix it (still differed)" : "FIXED it in every replay: the fix to try in play";
+            msr_receipt("suspects: %s, rows %s: %s; %d usable checks, %d of %d replays differed on screen, %d only elsewhere, %d could not be used",
+                        k_sv_long[v], k_sv_rows[v], t, chk[v], dif[v], rep[v], oth[v], bad[v]);
+            continue;
+        }
         msr_receipt("suspects: %s, rows %s: %s; %d usable checks, %d of %d replays differed on screen, %d only elsewhere, %d could not be used",
                     k_sv_long[v], k_sv_rows[v], verdict, chk[v], dif[v], rep[v], oth[v], bad[v]);
     }
-    {
+    if (chk[SV_NATIVE] || bad[SV_NATIVE]) {   // 0.5.2a: only when in the plan
         const char* verdict = !chk[SV_NATIVE] ? "NO RESULT (no usable check)" : dif[SV_NATIVE] ? "RULED OUT (native size still differed)" :
                               base ? "INVOLVED: native size came out right while the scaler's size differed" : "matched, but so did every control";
         msr_receipt("suspects: resolution scaler, row #24: %s; %d usable checks, %d of %d replays differed, %d could not be used",
@@ -6060,7 +6194,7 @@ static void rot_picture(u64 gap) {
         g_sw_next_ns = now;
         g_sw_scale0 = g_scale_req;
         g_rot_label_ver++;
-        msr_receipt("suspects: started: %d checks, each recording its picture with one change (control, draw settings, flat UI; four rounds; then 3 controls at native size; then all waits twice, last); Shared until the end; the test in use is shown on the screen", SW_N);
+        msr_receipt("suspects: started: %d checks, each recording its picture with one change (control, fixed texture, own slots; four rounds); Shared until the end; the test in use is shown on the screen", SW_N);
         return;
     }
     if (g_chk_rec || g_chk_req) return;   // a check in progress
