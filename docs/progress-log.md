@@ -15,6 +15,18 @@ Newest first.
   runtime path to that error means the GPU channel went into an error state (a GPU fault), so this is a
   GPU fault under every wait issued, as 0.5.1s's "Shared: wait" crash was (a theory until the .elf
   resolves the call)
+- The 0.5.1y .elf resolves the crash: graphics thread, gx_worker > latch_renderer > dk_latch_timed >
+  chk_run > chk_replay (+0x22c, the dkQueueFlush after a recorded flush inside the replay loop) >
+  deko3d Queue::flush > RaiseError(DkResult_Fail). So the live game survived the all-waits picture; the
+  check tool's replay of it crashed. Queue::flush raises Fail either when the queue is already in an error
+  state (a GPU fault found earlier) or when the kickoff fails with no GPU error; the dump can't tell which.
+  What the code does show: the replay counted a full wait as one gpfifo entry (deko3d makes two) and only
+  flushed at 1900 entries without waiting, so with all waits the GPU's 2048-entry queue could be asked to
+  hold several flushes' worth at once
+- 0.5.1z fix: two entries per full wait, three per wait list, and a wait for the GPU whenever the entries
+  sent since it was last idle would pass 1024 (normal pictures stay at about 400 to 700, so their replays
+  are unchanged); the receipt is written to the SD card before each check's replays and after it, and the
+  check line gives the most entries in one replay and the waits this added
 - 0.5.1z: verdicts count only replays where a colour render target or its VRAM copy differed; each
   check's result is written as soon as it ends; plan: control, draw settings, flat UI four times, three
   native-size controls, then all waits twice at the very end (scaler restored first)

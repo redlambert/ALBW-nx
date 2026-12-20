@@ -31,13 +31,16 @@ static void buf_write(FILE* f, LogBuf* b) {
     if (f && b->n) { fwrite(b->data, 1, b->n, f); fflush(f); }
     b->n = 0;
 }
+static pthread_mutex_t g_pump_lock = PTHREAD_MUTEX_INITIALIZER;   // 0.5.1z: the graphics thread pumps too (the check)
 void msr_log_pump(void) {
     static LogBuf out[2];   // swapped out under the lock, written outside it
+    pthread_mutex_lock(&g_pump_lock);
     pthread_mutex_lock(&g_buf_lock);
     for (int k = 0; k < 2; k++) { memcpy(out[k].data, g_buf[k].data, g_buf[k].n); out[k].n = g_buf[k].n; g_buf[k].n = 0; }
     pthread_mutex_unlock(&g_buf_lock);
     buf_write(g_receipt, &out[0]);
     buf_write(g_log, &out[1]);
+    pthread_mutex_unlock(&g_pump_lock);
 }
 
 static void vlog(FILE* f, const char* fmt, va_list ap) {

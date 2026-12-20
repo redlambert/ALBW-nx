@@ -413,12 +413,21 @@ waits" crashed: Atmosphere 2359-0001 = deko3d abort, DkResult_Fail. In deko3d's 
 gpu_error.cpp, dk_swapchain.cpp) that error at run time almost always follows the GPU channel entering an
 error state (a GPU fault), which deko3d's release build reports with no message. 0.5.1s's "Shared: wait"
 crash looks the same. Crash addresses: graphics thread PC albw-nx + 0x1afae5c, our frames + 0xf91c,
-+ 0xffcc, + 0x186f8, + 0x2fb34, + 0x31a64 (resolve with the 0.5.1y .elf).
++ 0xffcc, + 0x186f8, + 0x2fb34, + 0x31a64. Resolved with the 0.5.1y .elf: gx_worker > latch_renderer >
+dk_latch_timed > chk_run > chk_replay (the dkQueueFlush after a recorded flush in its loop) > deko3d
+Queue::flush > RaiseError(Fail): the check's replay crashed, not the live game. Fail there means the queue
+was already in an error state (GPU fault) or the kickoff failed with no GPU error; the dump can't tell which.
+Known flaw fixed in 0.5.1z: the replay counted a full wait as 1 gpfifo entry (deko3d: 2) and flushed at 1900
+without ever waiting, so all-waits replays could overfill the 2048-entry GPU queue (CHK_GP_PEND 1024 now).
 
 0.5.1z (to be uploaded): plan control, draw settings, flat UI x4, 3 native controls, all waits x2 last (the
 scaler goes back to the menu's size, 5 s to settle, before them). g_sw_scr / chk_screen_diff: replays where
 a colour render target or VRAM holding one differed; verdicts use only those, "only elsewhere" counted on
 its own. A "suspects: test N of 17" line after every check. Depth/stencil and light-table checks dropped.
+Replay queue: chk_replay waits for the GPU when entries since it was last idle would pass CHK_GP_PEND
+(1024), counting 2 per full wait (bars[] now u16); "check N: done" gives the most entries in one replay and
+the waits added; msr_log_pump runs before and after each check's replays (log.c: g_pump_lock). If the
+all-waits checks still crash with this, it is the GPU-fault path: the receipt names the check and its counts.
 
 ## Next step
 

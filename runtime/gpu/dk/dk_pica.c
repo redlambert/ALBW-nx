@@ -108,7 +108,7 @@ typedef struct {
     int draw;             // the draw (number in the picture) whose commands start this entry; -1 none
     u8 flush_after;       // the original submitted and flushed after this entry
     u8 nacc, clear;
-    u8 bars[5];           // barriers recorded in it, by DkBarrier
+    u16 bars[5];          // barriers recorded in it, by DkBarrier (0.5.1z: u16, the all-waits test records many)
     u32 tgt, tw, th, dtgt, verts;
     u8 scaled, tex_on, cat;   // cat: CAT_ bit of the draw (0.5.1v)
     u64 key;
@@ -1633,7 +1633,7 @@ static void hz_barrier(DkCmdBuf c, DkBarrier m, uint32_t inv) {
     if (c == g_cmd && (m == DkBarrier_Full || m == DkBarrier_Primitives)) g_render_pending = 0;   // 0.5.1x
     if (c == g_cmd && (unsigned)m < 5) {   // 0.5.1u: counted per picture, and per comparison-check entry
         g_bar_n[m]++;
-        if (g_chk_rec && g_chk_n && g_chk_ent[g_chk_n - 1].bars[m] < 255) g_chk_ent[g_chk_n - 1].bars[m]++;
+        if (g_chk_rec && g_chk_n && g_chk_ent[g_chk_n - 1].bars[m] < 65535) g_chk_ent[g_chk_n - 1].bars[m]++;
     }
     (dkCmdBufBarrier)(c, m, inv);
 }
@@ -5422,20 +5422,42 @@ static void chk_hash_live(u64* out, int all) {
 }
 // One replay: memory put back, the recorded lists with the planned wait before each entry, the
 // result hashed. Returns the number of watched (or all) blocks that differ from the reference.
+// 0.5.1z: run030 crashed (2359-0001, deko3d's abort) in the dkQueueFlush after a recorded flush inside
+// this loop, replaying test 6 "all waits". The old count took a full wait as one gpfifo entry, but
+// deko3d records it as two (maxwell/gpu_base.cpp: a split after SetReference and a NoPrefetch split),
+// and it only flushed, never waited, so the GPU's queue of 2048 entries could hold the entries of
+// several flushes at once. Now: two entries per full wait, three per wait list, and the CPU waits for
+// the GPU whenever the entries sent since it last went idle would pass CHK_GP_PEND. A normal picture
+// stays far below that (about 400 to 700), so its replays are unchanged.
+#define CHK_GP_PEND 1024
+static unsigned g_chk_gp_idles, g_chk_gp_max;   // per check: waits this added, most entries in one replay
 static u32 chk_replay(const u8* plan, int all, u32* first_diff) {
     g_chk_replays++;
     chk_copy_all(0);
     chk_run_list(dkCmdBufFinishList(g_chk_cmd), 0);
-    u32 gp = 2;   // gpfifo entries since the last queue flush (a rough count; the queue holds 2048)
+    u32 pend = 2, total = 2;   // gpfifo entries since the GPU was last idle, and in this replay
     for (u32 i = 0; i + 1 < g_chk_n; i++) {   // the last entry was opened after the final submit and is empty
         ChkEnt* e = &g_chk_ent[i];
-        u32 need = 1 + e->bars[DkBarrier_Full] + (plan[i] ? 2 : 0);
-        if (gp + need > 1900) { dkQueueFlush(g_q); gp = 0; }
+        u32 need = 1 + 2u * e->bars[DkBarrier_Full] + (plan[i] ? 3 : 0);
+        if (pend + need > CHK_GP_PEND) {
+            dkQueueFlush(g_q);
+            dkQueueWaitIdle(g_q);
+            pend = 0;
+            g_chk_gp_idles++;
+        }
         if (plan[i]) dkQueueSubmitCommands(g_q, g_chk_wait[plan[i]]);
         dkQueueSubmitCommands(g_q, e->list);
-        gp += need;
-        if (e->flush_after) { dkQueueFlush(g_q); gp = 0; if (e->flush_after == 2) dkQueueWaitIdle(g_q); }
+        pend += need;
+        total += need;
+        if (e->flush_after) {
+            dkQueueFlush(g_q);
+            if (e->flush_after == 2) {
+                dkQueueWaitIdle(g_q);
+                pend = 0;
+            }
+        }
     }
+    if (total > g_chk_gp_max) g_chk_gp_max = total;
     dkQueueFlush(g_q);
     dkQueueWaitIdle(g_q);
     chk_hash_live(g_chk_cur, all);
@@ -5778,6 +5800,8 @@ static void chk_run(void) {
     u32 D = g_chk_draws, E = g_chk_n - 1, fd = 0;
     char names[640];
     msr_receipt("check %d: recorded a picture of %u draws in %u steps; replaying it", g_chk_runs + 1, D, E);
+    g_chk_gp_idles = g_chk_gp_max = 0;   // 0.5.1z
+    msr_log_pump();   // 0.5.1z: on the SD card before the replays (run030's crash lost the lines still in memory)
     mutexLock(g_qlock);
     // the reference: a full wait before every draw
     chk_plan(0, 0, 0, CW_REF);
@@ -5880,7 +5904,9 @@ done:
         g_chk_saved++;
     }
     mutexUnlock(g_qlock);
-    msr_receipt("check %d: done in %.0f ms, %u replays", g_chk_runs + 1, armTicksToNs(armGetSystemTick() - t0) / 1e6, g_chk_replays - r0);
+    msr_receipt("check %d: done in %.0f ms, %u replays; GPU queue: at most %u entries in one replay, %u waits added to keep it from filling",
+                g_chk_runs + 1, armTicksToNs(armGetSystemTick() - t0) / 1e6, g_chk_replays - r0, g_chk_gp_max, g_chk_gp_idles);
+    msr_log_pump();   // 0.5.1z
 }
 static void chk_latch(void) {
     if (g_chk_rec) {   // the recorded picture is complete (flush(0) just submitted its last entry)
