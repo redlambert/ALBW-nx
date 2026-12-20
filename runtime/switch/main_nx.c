@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include <switch.h>
 #include "boot.h"
-#define MSR_VERSION "0.5.2a"
+#define MSR_VERSION "0.5.2b"
 #include "frame_plan.h"
 #include "audio_stretch.h"
 #include "msr_cpu.h"
@@ -86,8 +86,8 @@ static void* game_main(void* arg) {
 static DkDevice g_dev;
 static DkQueue g_queue;
 static DkSwapchain g_swap;
-static DkMemBlock g_fb_mem, g_cmd_mem, g_tex_mem, g_up_mem, g_panel_mem, g_fps_mem, g_lbl_mem;
-static DkImage g_fb[3], g_scr[2], g_panel_img, g_fps_img, g_lbl_img;
+static DkMemBlock g_fb_mem, g_cmd_mem, g_tex_mem, g_up_mem, g_panel_mem, g_fps_mem;
+static DkImage g_fb[3], g_scr[2], g_panel_img, g_fps_img;
 static int g_swap_n;   // screen buffers in the swapchain now: 2, or 3 (port menu "Screen buffers")
 // single-screen HUD: its shaders, a uniform block, and the bottom screen's descriptors
 static DkMemBlock g_hud_code, g_hud_data;
@@ -203,20 +203,6 @@ static void display_init(void) {
         mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
         g_fps_mem = dkMemBlockCreate(&mm);
         dkImageInitialize(&g_fps_img, &pl, g_fps_mem, img_off);
-        // 0.5.1x: and the test label's
-        dkImageLayoutMakerDefaults(&lm, g_dev);
-        lm.flags = DkImageFlags_Usage2DEngine;
-        lm.format = DkImageFormat_RGBA8_Unorm;
-        lm.dimensions[0] = LBL_W;
-        lm.dimensions[1] = LBL_H;
-        dkImageLayoutInitialize(&pl, &lm);
-        psz = (u32)dkImageLayoutGetSize(&pl);
-        pal = dkImageLayoutGetAlignment(&pl);
-        img_off = (LBL_W * LBL_H * 4 + pal - 1) & ~(pal - 1);
-        dkMemBlockMakerDefaults(&mm, g_dev, (img_off + psz + 0xFFFF) & ~0xFFFFu);
-        mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
-        g_lbl_mem = dkMemBlockCreate(&mm);
-        dkImageInitialize(&g_lbl_img, &pl, g_lbl_mem, img_off);
     }
 
     {   // test15: the highlight's colour, an 8x8 image (CPU-filled, copied in once)
@@ -581,25 +567,6 @@ static void present(void) {
         }
         DkImageRect fs = {0, 0, 0, FPS_W, FPS_H, 1}, fd = {FB_W - 8 - FPS_W, 8, 0, FPS_W, FPS_H, 1};   // bottom right
         dkCmdBufBlitImage(g_cmd, &fv, &fs, &fbv, &fd, 0, 0);
-    }
-    {   // 0.5.1x: the test label (the rotation's turn and setup), top left, whatever the frame counter does
-        unsigned dkr_rot_label(char* out, size_t n);   // gpu/dk/dk_pica.c
-        char lt[64];
-        unsigned key = dkr_rot_label(lt, sizeof lt);
-        if (key) {
-            DkImageView lv;
-            dkImageViewDefaults(&lv, &g_lbl_img);
-            const u32* px = port_menu_label(lt, key);
-            if (px) {   // rows bottom to top, like the frame counter
-                u32* dst = (u32*)dkMemBlockGetCpuAddr(g_lbl_mem);
-                for (u32 y = 0; y < LBL_H; y++) memcpy(dst + y * LBL_W, px + (LBL_H - 1 - y) * LBL_W, LBL_W * 4);
-                DkCopyBuf src = {dkMemBlockGetGpuAddr(g_lbl_mem), 0, 0};
-                DkImageRect r = {0, 0, 0, LBL_W, LBL_H, 1};
-                dkCmdBufCopyBufferToImage(g_cmd, &src, &lv, &r, 0);
-            }
-            DkImageRect ls = {0, 0, 0, LBL_W, LBL_H, 1}, ld = {8, FB_H - 8 - LBL_H, 0, LBL_W, LBL_H, 1};   // top left
-            dkCmdBufBlitImage(g_cmd, &lv, &ls, &fbv, &ld, 0, 0);
-        }
     }
     if (g_menu_open) {
         DkImageView pv;
@@ -1179,12 +1146,6 @@ int main(int argc, char** argv) {
         dkr_compiler_init(DIR "/shadercache11");   // test11: a fresh folder, so no older (slower) compiles are reused
         void dkr_set_fsrec(const u8* rec, size_t size);
         dkr_set_fsrec(msr_fsrec_data, msr_fsrec_data ? (size_t)(msr_fsrec_end - msr_fsrec_data) : 0);
-        void dkr_selftest(const u8* rec, size_t size, const char* png_path);
-        char st_png[300];
-        snprintf(st_png, sizeof st_png, "%s/selftest.png", g_run_dir);
-        dkr_selftest(msr_fsrec_data, msr_fsrec_data ? (size_t)(msr_fsrec_end - msr_fsrec_data) : 0, st_png);
-        void dkr_scaler_selftest(void);
-        dkr_scaler_selftest();
         g_gpu_render = 1;
     }
     if (R_SUCCEEDED(audoutInitialize()) && R_SUCCEEDED(audoutStartAudioOut())) {
@@ -1274,17 +1235,16 @@ int main(int argc, char** argv) {
                     msr_receipt("  per draw: %.1f us of GPU time over %u draws (texture bindings %s, state uploads %s, GPU test %s); %u descriptors written, %u uniform uploads and %u state binds skipped",
                                 dn ? gd * 1000.0 / dn : 0.0, dn, dkr_desc_shared_now() ? "shared" : "per draw",
                                 g_set.state_every ? "every draw" : "on change",
-                                g_gpu_test_mode == 1 ? "skip draws" : g_gpu_test_mode == 2 ? "flat pixels" : g_gpu_test_mode == 6 ? "no upload waits" : g_gpu_test_mode >= 7 ? "a Shared test" : "off", dw, ps, bsk);
+                                g_gpu_test_mode == 1 ? "skip draws" : g_gpu_test_mode == 2 ? "flat pixels" : g_gpu_test_mode == 6 ? "no upload waits" : "off", dw, ps, bsk);
                     unsigned dkr_tex_wait_stat(void);
                     {
                         unsigned dkr_upload_wait_stat(void);   // 0.5.1l
-                        unsigned dkr_shared_test_stat(void);   // 0.5.1m
                         unsigned dkr_clear_wait_stat(void);    // 0.5.1n
                         unsigned tw = dkr_tex_wait_stat();
                         unsigned uw = dkr_upload_wait_stat();
                         unsigned cw = dkr_clear_wait_stat();
-                        msr_receipt("  shared bindings: %u waits for a texture or render target write before a draw; %u waits before an image was written over; %u waits before a clear; %u draws under a Shared test",
-                                    tw, uw, cw, dkr_shared_test_stat());
+                        msr_receipt("  waits before draws: %u for a texture or render target write; %u before an image was written over; %u before a clear",
+                                    tw, uw, cw);
                         void dkr_hz_report(void);   // 0.5.1o
                         dkr_hz_report();
                     }

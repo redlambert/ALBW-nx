@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-19 (0.5.2a).
+on 2026-12-19 (0.5.2b).
 
 ## What this is
 
@@ -119,6 +119,10 @@ on 2026-12-19 (0.5.2a).
   barriers per 5 s; large reads 33 to 42 MB/s
 
 ## Open problems, in priority order
+
+Current state (0.5.2b): the Shared flicker hunt is closed. Per draw is the setting (default, and the
+saved key moved to descperdraw6). Speed is now the main open problem: make Per draw hold 60 by making
+everything else cheaper. The items below are history; 2 and 3 are superseded by this paragraph.
 
 0. run005 (0.5.1b): Alec reports the text flicker gone without using the Reuse test. Not yet
    seen across a long run. If it comes back, the Reuse test row below is still in the menu
@@ -441,23 +445,36 @@ content, written once with g_desc_inval; the table starts over with flush(1) at 
 unusable); DESC_SEG_N shrank to (65536 - 1024) / 4. chk_ui_writes: per check, the textures UI draws read
 that the same picture wrote, with the writer kind and when (before, between, after the UI reads).
 
+run032 (0.5.2a, all 12 checks): controls wrong on screen in 2 of 4 checks (9 of 24 replays); fixed texture
+right 24 of 24; own slots wrong 16 of 24 (did not fix it). The receipt's fixed-texture verdict ("contents,
+#10") is not sound: every UI draw got the same stand-in, so a UI draw reading another UI draw's texture
+could not show. chk_ui_writes found no write to any texture UI draws read during the picture (the one
+"render target" it listed was the screen's own target, read by the copy to VRAM inside the same entry,
+not sampled), which leaves #17, a draw reading another draw's texture, as the strongest reading. Not
+proven. Every working fix so far is a wait before the UI draws (run026, Shared: wait, Shared: rebind),
+and Per draw is the same in effect (binding its own set waits); none played better than Per draw.
+
+0.5.2b (to be uploaded): Per draw kept; the flicker test code removed: the comparison check, suspect test
+and rotation, fixes 2 and 3, Dekopon rules, the 0.5.1v fix and draw kinds, the draw probe (code, shader,
+mkshaders job, PROBE blocks: pica_fsh.glsl and mkshaders.py are byte-identical to 0.5.1o again), the
+hazard checker, the overwrite and command chunk guards, GPU test choices 7 to 15 and 11, the startup
+self-tests (fragment shader and scaler), the on-screen test label (main_nx.c, port_menu.c/h). Kept as
+measuring tools for the speed work: the 5 s reports (dkr_hz_report now gives the waits and late pictures
+lines only), hitch lines, the trace and A/B (GPU test row), layout dumps (the highlight issue is still
+open). The Shared texture bindings option is still in the menu; it flickers.
+
+### Final state of the suspects table (0.5.2b)
+
+Ruled out: #1 to #9, #11 to #16, #18 to #24 (as listed above). #10 or #17 is where it is: what UI and text
+draws read from their textures (flat UI: right 24 of 24 in run031). #17 is the strongest reading (run032).
+Not fixed without a wait; settled on Per draw.
+
 ## Next step
 
-0.5.2a: fixed texture RIGHT means #10: fix the write the chk_ui_writes lines name. Still wrong means #17:
-if own slots FIXED it, the next build puts own slots on UI draws in normal play (Shared), judged by Alec's
-eyes and late pictures against Per draw. If own slots did not fix it, look at how the handles reach the
-draw (dkCmdBufBindTextures writes them into the driver constant buffer with LoadConstbufData).
-Read the "suspects: test N" lines (they survive a crash) and the verdicts. Controls must differ on screen
-for any verdict to count. A row marked CAUSE: build the fix around that change (only for the draws that
-need it) and confirm with Alec's eyes. If the all-waits checks crash again, resolve the addresses with the
-.elf of that build. Every row ruled out:
-row #25 or two causes at once; tell Alec plainly and settle on Per draw unless a two-change test is
-agreed. Keep the suspects table current.
-
-Testing code to strip in the clean release: startup self-tests, hitch lines, layout dumps, GPU test row
-Shared tests 7 to 15, the hazard checker, the draw probe and its shader job, the overwrite guard, the
-command chunk guard, the comparison check and rotation, the probe uniform at g_ubo+0x1200. Keep Draw
-state Check and the waits from 0.5.1l and 0.5.1n.
+Speed under Per draw. Get a Per draw run at stock clocks over the busy spots (water, crowded overworld)
+first and build from its numbers: per draw GPU time, recording time per draw, the CPU split, late
+pictures. Known before: run022's split (GPU draws 43%, recording draws 22%, reading command lists 10%,
+screen steps 9%), about 55 to 60 us of GPU time per draw at 460 MHz, and busy scenes GPU bound.
 
 ## Touch menus: what other ports do (researched Dec 2026)
 

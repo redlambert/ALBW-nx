@@ -19,14 +19,9 @@ int g_gpu_test_mode;   // switch-test10: 0 off, 1 skip draws, 2 flat pixels (thi
                        // (capture 1 s) is off the row: in run011 its GPU steps put the GPU queue in an error
                        // state and deko3d stopped the game (2359-0001); the trace and A/B ran fine
 // 0.5.1l: 6 "No upload waits" (dk_pica.c wait_before_overwrite off, to see the flicker it stops)
-// 0.5.1m: 7 to 10 the Shared tests (dk_pica.c g_shared_test)
-// 0.5.1p: 11 "Draw probe" (dk_pica.c probe_frame), started when the menu closes, runs once
-// 0.5.1q: 12 "Shared: idle each picture" (the CPU waits for the GPU at each screen latch), 13 "Shared:
-// general shader" (every draw on the general fragment shader): the two things the probe changed
-// 0.5.1r: 14 "Shared: idle each submit" (the CPU waits after every submit), 15 "Shared: GPU wait at
-// each batch" (a full barrier at each list's first draw; the CPU does not wait)
-#define GPU_TEST_N 15
-static const int k_gpu_test_modes[GPU_TEST_N] = {0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};   // the row's choices, as dkr_set_gpu_test numbers them
+// 0.5.2b: the Shared tests (7 to 10, 12 to 15) and the draw probe (11) are gone with the flicker hunt
+#define GPU_TEST_N 6
+static const int k_gpu_test_modes[GPU_TEST_N] = {0, 1, 2, 4, 5, 6};   // the row's choices, as dkr_set_gpu_test numbers them
 static const char* gpu_test_name(int m) {
     switch (m) {
     case 1: return "Skip draws";
@@ -34,15 +29,6 @@ static const char* gpu_test_name(int m) {
     case 4: return "Trace 2 s";
     case 5: return "A/B bindings";
     case 6: return "No upload waits";
-    case 7: return "Shared: wait";
-    case 8: return "Shared: new cache";
-    case 9: return "Shared: both";
-    case 10: return "Shared: rebind";
-    case 11: return "Draw probe";
-    case 12: return "Shared: idle each picture";
-    case 13: return "Shared: general shader";
-    case 14: return "Shared: idle each submit";
-    case 15: return "Shared: GPU wait at each batch";
     }
     return "Off";
 }
@@ -162,7 +148,7 @@ static void save(void) {
     // written in place: the SD card cannot rename over an existing file (learned on MPH-nx)
     FILE* f = fopen(g_path, "w");
     if (!f) return;
-    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw5=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate2=%d\nminimap=%d\npausemode=%d\nbuffers=%d\nhdtex=%d\nhdtex_scale=%d\nlayout15=1\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate, g_set.minimap, g_set.pause_mode, g_set.buffers, g_set.hdtex, g_set.hdtex_scale);
+    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ndescperdraw6=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate2=%d\nminimap=%d\npausemode=%d\nbuffers=%d\nhdtex=%d\nhdtex_scale=%d\nlayout15=1\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.desc_per_draw, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate, g_set.minimap, g_set.pause_mode, g_set.buffers, g_set.hdtex, g_set.hdtex_scale);
     for (int k = 0; k < NBIND; k++) fprintf(f, "bind%d=%llu\n", k, (unsigned long long)g_set.bind[k]);
     fclose(f);
 }
@@ -176,8 +162,8 @@ void port_menu_init(const char* settings_path) {
     g_set.pacing = 1;  // switch-test5: on by default, the menu turns it off for comparison
     g_set.desc_per_draw = 1;   // 0.5.1m: Per draw again. 0.5.1k made Shared the default for its speed (run011:
                                // 59.9 against 39 at a slow spot) but it flickers on the title screen and
-                               // UI (run012 to run014), as in run004. The descperdraw5 key, so 0.5.1k's
-                               // saved Shared does not carry over
+                               // UI (run012 to run014), as in run004. 0.5.2b: the descperdraw6 key, so a
+                               // Shared saved during the flicker hunt (run030 to run032) does not carry over
     g_set.state_every = 0;   // 0.5.0: the settings played through test 22 (state on change, screens and
     g_set.screens_vram = 1;  // copies through VRAM) are the defaults for a fresh install
     g_set.copies = 1;
@@ -208,7 +194,7 @@ void port_menu_init(const char* settings_path) {
             else if (sscanf(line, "fps60=%d", &v) == 1) g_set.fps60 = v != 0;
             else if (sscanf(line, "gxthread=%d", &v) == 1) g_set.gxthread = v != 0;
             else if (sscanf(line, "pacing=%d", &v) == 1) g_set.pacing = v != 0;
-            else if (sscanf(line, "descperdraw5=%d", &v) == 1) g_set.desc_per_draw = v != 0;
+            else if (sscanf(line, "descperdraw6=%d", &v) == 1) g_set.desc_per_draw = v != 0;
             else if (sscanf(line, "buffers=%d", &v) == 1) g_set.buffers = v != 0;
             else if (sscanf(line, "stateevery=%d", &v) == 1) g_set.state_every = v != 0;
             else if (sscanf(line, "noskip=%d", &v) == 1) g_set.noskip = v != 0;
@@ -338,7 +324,7 @@ static void open_menu(int open) {
     msr_receipt("menu: %s", open ? "opened (game paused)" : "closed");
     if (!open) save();
     dkr_gpu_test_menu(open);   // 0.5.1j: a capture, trace or A/B starts as the menu closes
-    if (!open && (g_gpu_test_mode == 4 || g_gpu_test_mode == 11)) {   // the trace and the probe run once: the row goes back to Off
+    if (!open && g_gpu_test_mode == 4) {   // the trace runs once: the row goes back to Off
         g_gpu_test_mode = 0;
         dkr_set_gpu_test(0);
     }
@@ -524,17 +510,6 @@ void port_menu_layout(Rect* t, Rect* b) {
         else { *t = (Rect){40, 0, 1200, 720}; *b = (Rect){0, 0, 0, 0}; }
         break;
     }
-}
-
-// ---- 0.5.1x: test label -------------------------------------------------------------------------------
-static u32 g_lbl_px[LBL_W * LBL_H];
-const u32* port_menu_label(const char* t, unsigned key) {
-    static unsigned last;
-    if (key == last) return 0;
-    last = key;
-    for (int i = 0; i < LBL_W * LBL_H; i++) g_lbl_px[i] = RGBA(0, 0, 0);
-    text_to(g_lbl_px, LBL_W, LBL_H, 4, 4, t, RGBA(255, 255, 255));
-    return g_lbl_px;
 }
 
 // ---- frame counter -------------------------------------------------------------------------------------

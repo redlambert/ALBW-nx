@@ -44,12 +44,6 @@ def main():
             ('selftest_vsh', 'vert', os.path.join(R, 'gpu/dk/test/selftest_vsh.glsl')),
             ('hud_vsh', 'vert', os.path.join(R, 'switch/hud_vsh.glsl')),
             ('hud_fsh', 'frag', os.path.join(R, 'switch/hud_fsh.glsl'))]
-    # 0.5.1p: the general fragment shader with the draw probe (PROBE, see pica_fsh.glsl)
-    fsh = open(os.path.join(R, 'gpu/dk/pica_fsh.glsl')).read()
-    assert '#version 460\n' in fsh
-    probe_src = os.path.join(out_dir, 'pica_fsh_probe.glsl')
-    open(probe_src, 'w').write(fsh.replace('#version 460\n', '#version 460\n#define PROBE 1\n', 1))
-    jobs.append(('pica_fsh_probe', 'frag', probe_src))
     inc = open(os.path.join(R, 'gpu/dk/vram_ops.inc')).read()
     for k in KERNELS:
         src = os.path.join(out_dir, 'vram_%s.glsl' % k)

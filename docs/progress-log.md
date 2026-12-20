@@ -2,6 +2,20 @@
 
 Newest first.
 
+## 2026-12-19: 0.5.2b, Per draw and the flicker test code removed (run032)
+
+- run032 (0.5.2a): controls wrong on screen 2 of 4 checks; fixed texture right 24 of 24; own slots wrong
+  16 of 24. The fixed-texture verdict printed ("contents, #10") does not hold: one stand-in for every UI
+  draw hides a draw reading another UI draw's texture, and no texture the UI draws read was written in
+  the picture. Strongest reading: #17, not proven. Alec and Claude settled on Per draw (the agreed stop
+  line: the only working fixes are waits before UI draws, which played worse than Per draw in run026)
+- Checked: MSR-nx 0.8.6's lighting change is already here (fs_straight.c, test11); nothing to port
+- 0.5.2b: test code removed (see handoff.md "0.5.2b"); dk_pica.c 6233 to 3833 lines; the hazard
+  checker's per-access work and the guards' per-write checks are gone from the draw path. Per draw saved
+  under a new key (descperdraw6). Not compiled here: clang syntax passes on dk_pica.c, main_nx.c and
+  port_menu.c show only the stub-header errors they always show; every removed function was checked for
+  callers in other files
+
 ## 2026-12-19: 0.5.2a, fixed texture and own slots (run031)
 
 - run031 (0.5.1z, CPU 1224 MHz, GPU 460 MHz, file select, no crash): controls wrong on screen in 13 of
