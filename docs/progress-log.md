@@ -2,6 +2,14 @@
 
 Newest first.
 
+## 2026-12-19: 0.5.2d, Shared with a rebind before UI draws is the default (run034 to run036)
+
+- run035/036 (0.5.2c): no flicker with the shared set bound again before UI and text draws, nor with
+  those draws bound as Per draw; GPU time a draw 40 to 43 us against Per draw's 54 to 65 at the same
+  clocks. Binding a set is what prevents the flicker, not the texture numbers
+- 0.5.2d: Texture bindings "Shared" (with that rebind) by default, "Per draw" as the fallback, the
+  other 0.5.2c choices removed. run034's high clocks came from sys-clk's temporary override, not the port
+
 ## 2026-12-19: 0.5.2c, three Shared variants on the Texture bindings row (review)
 
 - Review of 0.5.1w to 0.5.2b: the 0.5.2b removal checks out (compiles in the sandbox, no dangling

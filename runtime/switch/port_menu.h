@@ -21,8 +21,7 @@ typedef struct {
     int fps60;         // frame rate: 0 the 3DS's 30, 1 60 (os/sched.c msr_frame_limit_ms)
     int pacing;        // frame pacing: 1 the game stays at most a few pictures ahead of the GPU (dk_pica.c dk_latch), 0 off
     int desc_per_draw; // texture bindings: 0 shared pool (switch-test6), 1 per draw as before
-    int texbind;       // 0.5.2c: texture bindings: 0 Per draw, 1 Shared, 2 Shared with a rebind before UI draws,
-                       // 3 Shared with UI draws bound like Per draw, 4 Shared with a rebind before every draw
+    int texbind;       // 0.5.2d: texture bindings: 0 Shared (with the shared set bound again before UI and text draws), 1 Per draw
     int state_every;   // state uploads: 0 only on change (switch-test6), 1 every draw as before
     int noskip;        // skip unseen work (gpu/frame_plan.c): 0 on, 1 off (switch-test9 flicker check)
     int copies;        // GX copies and transfers: 0 from render target images, 1 through VRAM (dk_pica.c img_source)

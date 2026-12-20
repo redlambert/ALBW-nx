@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-19 (0.5.2c).
+on 2026-12-19 (0.5.2d).
 
 ## What this is
 
@@ -495,20 +495,29 @@ is gone, so this only matters if it comes back (log the queue's error state then
 lighting off and every enabled texture from main memory or none (the set run026's wait fixed). The
 5 s report adds a "Shared variant" line.
 
+### 0.5.2d: the flicker fixed
+
+run035/036 (0.5.2c, Alec's eyes, clocks mildly raised): "Shared, UI rebind" and "Shared, UI own set"
+had no flicker; "Shared, rebind all" had none either but played like Per draw. So candidate 2 holds:
+binding a set is what keeps draws from flickering, not the texture numbers. run035 at one set of clocks
+(CPU 1326, GPU 537, memory 1600): GPU time a draw 54 to 65 us on Per draw, 40 to 43 on UI rebind, 45 on
+UI own set; late pictures 0 to 2 per 5 s on UI rebind. run036 (mostly UI rebind, clocks moving): 59 to
+60 fps at GPU 460 and up; at stock (1020/307) busy stretches ran 24 to 48 fps with many late pictures
+(no Per draw at 307 in the same spot to compare).
+
+0.5.2d: Texture bindings is "Shared" (the shared set bound again before each UI and text draw,
+g_ui_mode) by default, with "Per draw" as the fallback; saved as texbind8, so earlier saves are not
+read. Plain Shared, UI own set and rebind all are gone. The 5 s report's "UI rebind" line gives UI
+draws and rebinds per picture. Note: an outside clock tool (sys-clk's temporary override) raised the
+clocks in run034; the port changes clocks only through its menu, and logs every change.
+
 ## Next step
 
-Alec's 0.5.2c session: each Texture bindings choice at a spot that flickers (file select "New file",
-title menu) and at a busy spot, Per draw at the same busy spot. Then:
-- UI rebind stops the flicker: candidate 2; keep it if its late pictures are near Shared's
-- Only UI own set stops it: candidate 1; keep it if faster than Per draw
-- Rebind all stops it but neither UI choice does: compare its speed with Per draw
-- None: Per draw stays; next is speed under Per draw (below)
-
-Speed under Per draw (if it stays): get a Per draw run at stock clocks over the busy spots (water,
-crowded overworld) first and build from its numbers: per draw GPU time, recording time per draw, the
-CPU split, late pictures. Known before: run022's split (GPU draws 43%, recording draws 22%, reading
-command lists 10%, screen steps 9%), about 55 to 60 us of GPU time per draw at 460 MHz, and busy
-scenes GPU bound.
+Speed on Shared (UI rebind) at stock clocks (1020 / 307 handheld). Get one run over the busy spots
+(water, crowded overworld) with sys-clk off or at stock, and build from its numbers: GPU time per draw,
+recording time per draw, the CPU split, late pictures. Known before: run022's split (GPU draws 43%,
+recording draws 22%, reading command lists 10%, screen steps 9%), and busy scenes GPU bound. Check the
+"speed at" clocks in every receipt before comparing runs.
 
 ## Touch menus: what other ports do (researched Dec 2026)
 

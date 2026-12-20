@@ -11,8 +11,11 @@
 void dkr_set_sync_mode(int m);   // gpu/dk/dk_pica.c
 void dkr_set_pacing(int on);     // gpu/dk/dk_pica.c
 void dkr_set_hdtex(int on);      // gpu/dk/dk_pica.c
-void dkr_set_draw_opts(int shared_desc, int state_cache);   // gpu/dk/dk_pica.c (0.5.2c: shared_desc is the texbind choice)
-static const char* const k_texbind_name[5] = {"Per draw", "Shared", "Shared, UI rebind", "Shared, UI own set", "Shared, rebind all"};
+void dkr_set_draw_opts(int shared_desc, int state_cache);   // gpu/dk/dk_pica.c (0: Per draw, 2: Shared with the UI rebind)
+// 0.5.2d: Shared means Shared with the shared set bound again before each UI and text draw, which ends
+// the UI and text flicker (run035/036); Per draw stays as the fallback
+static const char* const k_texbind_name[2] = {"Shared", "Per draw"};
+#define TEXBIND_OPT(t) ((t) == 0 ? 2 : 0)
 void fp_set_enabled(int on);   // gpu/frame_plan.c
 void dkr_set_gpu_test(int m);   // gpu/dk/dk_pica.c
 int g_gpu_test_mode;   // switch-test10: 0 off, 1 skip draws, 2 flat pixels (this session only, not saved)
@@ -149,7 +152,7 @@ static void save(void) {
     // written in place: the SD card cannot rename over an existing file (learned on MPH-nx)
     FILE* f = fopen(g_path, "w");
     if (!f) return;
-    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ntexbind7=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate2=%d\nminimap=%d\npausemode=%d\nbuffers=%d\nhdtex=%d\nhdtex_scale=%d\nlayout15=1\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.texbind, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate, g_set.minimap, g_set.pause_mode, g_set.buffers, g_set.hdtex, g_set.hdtex_scale);
+    fprintf(f, "layout=%d\nclock=%d\ngpu=%d\nfps=%d\nsync=%d\ncopies=%d\nscale=%d\nfps60=%d\ngxthread=%d\npacing=%d\ntexbind8=%d\nstateevery=%d\nnoskip=%d\nscreens=%d\nxlate2=%d\nminimap=%d\npausemode=%d\nbuffers=%d\nhdtex=%d\nhdtex_scale=%d\nlayout15=1\n", g_set.layout, g_set.clock, g_set.gpu, g_set.show_fps, g_set.sync, g_set.copies, g_set.scale, g_set.fps60, g_set.gxthread, g_set.pacing, g_set.texbind, g_set.state_every, g_set.noskip, g_set.screens_vram, g_set.xlate, g_set.minimap, g_set.pause_mode, g_set.buffers, g_set.hdtex, g_set.hdtex_scale);
     for (int k = 0; k < NBIND; k++) fprintf(f, "bind%d=%llu\n", k, (unsigned long long)g_set.bind[k]);
     fclose(f);
 }
@@ -161,7 +164,7 @@ void port_menu_init(const char* settings_path) {
     g_set.clock = CLOCK_STOCK;
     g_set.sync = 1;   // Fewer waits: played on since test 13 without problems
     g_set.pacing = 1;  // switch-test5: on by default, the menu turns it off for comparison
-    g_set.texbind = 0;         // 0.5.2c: Per draw (texbind7 key: earlier saves are not read)
+    g_set.texbind = 0;         // 0.5.2d: Shared with the UI rebind (texbind8 key: earlier saves are not read)
     g_set.desc_per_draw = 1;   // 0.5.1m: Per draw again. 0.5.1k made Shared the default for its speed (run011:
                                // 59.9 against 39 at a slow spot) but it flickers on the title screen and
                                // UI (run012 to run014), as in run004. 0.5.2b: the descperdraw6 key, so a
@@ -196,7 +199,7 @@ void port_menu_init(const char* settings_path) {
             else if (sscanf(line, "fps60=%d", &v) == 1) g_set.fps60 = v != 0;
             else if (sscanf(line, "gxthread=%d", &v) == 1) g_set.gxthread = v != 0;
             else if (sscanf(line, "pacing=%d", &v) == 1) g_set.pacing = v != 0;
-            else if (sscanf(line, "texbind7=%d", &v) == 1) g_set.texbind = v >= 0 && v <= 4 ? v : 0;
+            else if (sscanf(line, "texbind8=%d", &v) == 1) g_set.texbind = v == 1;
             else if (sscanf(line, "buffers=%d", &v) == 1) g_set.buffers = v != 0;
             else if (sscanf(line, "stateevery=%d", &v) == 1) g_set.state_every = v != 0;
             else if (sscanf(line, "noskip=%d", &v) == 1) g_set.noskip = v != 0;
@@ -218,7 +221,7 @@ void port_menu_init(const char* settings_path) {
     msr_receipt("menu: frame pacing %s", g_set.pacing ? "on" : "off");
     dkr_set_hdtex(g_set.hdtex);
     msr_receipt("menu: HD textures %s", g_set.hdtex ? "on" : "off");
-    dkr_set_draw_opts(g_set.texbind, !g_set.state_every);
+    dkr_set_draw_opts(TEXBIND_OPT(g_set.texbind), !g_set.state_every);
     msr_receipt("menu: texture bindings %s, state uploads %s", k_texbind_name[g_set.texbind], g_set.state_every ? "every draw" : "on change");
     fp_set_enabled(!g_set.noskip);
     msr_receipt("menu: skip unseen work %s", g_set.noskip ? "off" : "on");
@@ -409,8 +412,8 @@ u32 port_menu_input(u64 held) {
             msr_receipt("menu: reuse test %d", g_reuse);
         }
         if ((dx || (down & HidNpadButton_A)) && (g_row == ROW_DESC || g_row == ROW_STATE)) {
-            if (g_row == ROW_DESC) g_set.texbind = (g_set.texbind + (dx < 0 ? 4 : 1)) % 5; else g_set.state_every = !g_set.state_every;
-            dkr_set_draw_opts(g_set.texbind, !g_set.state_every);
+            if (g_row == ROW_DESC) g_set.texbind = !g_set.texbind; else g_set.state_every = !g_set.state_every;
+            dkr_set_draw_opts(TEXBIND_OPT(g_set.texbind), !g_set.state_every);
             msr_receipt("menu: texture bindings %s, state uploads %s", k_texbind_name[g_set.texbind], g_set.state_every ? "every draw" : "on change");
             g_dirty = 1;
         }
