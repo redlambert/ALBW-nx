@@ -78,6 +78,16 @@ static unsigned g_draws_since_flush;
 
 // 0.5.1w: gaps between top-screen pictures (per report): all, over 20 ms (a frame late), over 36 ms
 static unsigned g_gap_n, g_gap_late, g_gap_late2;
+// 0.5.2c: three Shared variants on the Texture bindings row, to tell apart what keeps Per draw from
+// flickering (see docs/handoff.md, 0.5.2c). Per draw binds a set of its own before every draw, and its
+// texture numbers are always 0 to 3. Under Shared the numbers change every draw and the set is bound
+// once a list.
+//   1 UI rebind: the same shared set bound again before each UI and text draw (numbers still change)
+//   2 UI own set: each UI and text draw bound exactly as Per draw binds (its own set, numbers 0 to 3)
+//   3 rebind all: the shared set bound again before every draw (the old GPU test 10, never timed)
+// UI and text draws: lighting off and every texture used from the game's main memory (or none).
+static int g_ui_mode;
+static unsigned g_ui_draws, g_ui_rebinds, g_ui_own;   // per report
 // 0.5.1u: barriers per picture, by kind, for the receipt
 static unsigned g_bar_n[5], g_light_frag, g_light_full, g_rep_pics, g_rep_desc_img;
 
@@ -1328,6 +1338,10 @@ static void cmd_barrier(DkCmdBuf c, DkBarrier m, uint32_t inv) {
 // the 5 s report (main_nx.c): waits and late pictures
 void dkr_hz_report(void) {
     double pics = g_rep_pics ? (double)g_rep_pics : 1.0;
+    if (g_ui_mode)
+        msr_receipt("  Shared variant (0.5.2c) %s, per picture: %.1f UI and text draws, %.1f shared set rebinds, %.1f UI draws bound like Per draw",
+                    g_ui_mode == 1 ? "UI rebind" : g_ui_mode == 2 ? "UI own set" : "rebind all", g_ui_draws / pics, g_ui_rebinds / pics, g_ui_own / pics);
+    g_ui_draws = g_ui_rebinds = g_ui_own = 0;
     msr_receipt("  waits, texture bindings %s, per picture: %.1f full, %.1f fragments, %.1f primitives, %.1f with no wait; light waits before draws: %.1f fragments, %.1f full (after a copy); %.1f image descriptors written",
                 g_desc_shared ? "Shared" : "Per draw", g_bar_n[DkBarrier_Full] / pics, g_bar_n[DkBarrier_Fragments] / pics, g_bar_n[DkBarrier_Primitives] / pics,
                 g_bar_n[DkBarrier_None] / pics, g_light_frag / pics, g_light_full / pics, g_rep_desc_img / pics);
@@ -1916,9 +1930,11 @@ void dkr_gpu_test_menu(int open) {
 }
 void dkr_set_draw_opts(int shared_desc, int state_cache) {
     g_x.valid = 0;   // Option A: a kept translation does not outlive a setting change
-    g_desc_menu = shared_desc;
+    g_desc_menu = shared_desc != 0;
+    g_ui_mode = shared_desc >= 2 && shared_desc <= 4 ? shared_desc - 1 : 0;   // 0.5.2c: see g_ui_mode
+    g_desc_bound = 0;
     // 0.5.1j: A/B and the trace set the bindings themselves, and go back to the row's choice after
-    if (!g_ab_on && !g_cap_trace && !g_cap_pass && g_cap_req != 2) g_desc_shared = shared_desc;
+    if (!g_ab_on && !g_cap_trace && !g_cap_pass && g_cap_req != 2) g_desc_shared = g_desc_menu;
     g_state_cache = state_cache;
 }
 // For the frame counter: -1 when A/B is off, else the texture bindings of the current turn (1 shared)
@@ -2316,6 +2332,20 @@ static int dk_draw(int indexed) {
     }
     PH(1);
     int shared = g_desc_shared && g_desc_mem;
+    int ui_rebind = 0;
+    if (shared && g_ui_mode) {   // 0.5.2c: see g_ui_mode
+        int ui = !((r[0x8F] & 1) && !(r[0x1C6] & 1));
+        for (int u = 0; u < 3 && ui; u++) {
+            const DkImage* im = tex[u];
+            if (!im || !((r[0x80] >> u) & 1)) continue;
+            const u8* p = (const u8*)im;
+            if (p < (const u8*)g_tex || p >= (const u8*)(g_tex + MAX_TEX)) ui = 0;   // a target, a snapshot, an HD texture
+            else if (in_vram(g_tex[(p - (const u8*)g_tex) / sizeof(Tex)].addr, 1)) ui = 0;
+        }
+        if (ui) g_ui_draws++;
+        if (g_ui_mode == 3 || (ui && g_ui_mode == 1)) ui_rebind = 1;
+        if (ui && g_ui_mode == 2) { shared = 0; g_ui_own++; }   // bound as Per draw binds, below
+    }
     DkImageDescriptor idesc_tmp[4];
     DkSamplerDescriptor sdesc_tmp[4];
     u32 doff = shared || vals_same ? (vals_same ? g_x.doff : 0) : dyn_alloc(4 * sizeof(DkImageDescriptor) + 4 * sizeof(DkSamplerDescriptor), 64);
@@ -2497,6 +2527,7 @@ static int dk_draw(int indexed) {
     }
     if (shared) {
         if (g_desc_inval) { dkCmdBufBarrier(g_cmd, DkBarrier_None, DkInvalidateFlags_Descriptors); g_desc_inval = 0; }
+        if (ui_rebind) { g_desc_bound = 0; g_ui_rebinds++; }   // 0.5.2c: the same set bound again (see g_ui_mode)
         if (!g_desc_bound) {
             DkGpuAddr pool = dkMemBlockGetGpuAddr(g_desc_mem);
             dkCmdBufBindImageDescriptorSet(g_cmd, pool, DESC_IMG_N);

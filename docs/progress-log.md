@@ -2,6 +2,16 @@
 
 Newest first.
 
+## 2026-12-19: 0.5.2c, three Shared variants on the Texture bindings row (review)
+
+- Review of 0.5.1w to 0.5.2b: the 0.5.2b removal checks out (compiles in the sandbox, no dangling
+  calls, shader files as 0.5.1o). The one Per draw change since 0.5.1o is 0.5.1u's Fragments wait on
+  kept draw states after a target switch (run029 Per draw showed no flicker with it)
+- The stop line's reason does not hold: run026 (waits before UI only) played far worse than Per draw
+  (binds before every draw), so Per draw's bind is likely not a full wait
+- 0.5.2c: Texture bindings gains "Shared, UI rebind", "Shared, UI own set" and "Shared, rebind all",
+  to tell the bind itself from the texture numbers. Details in handoff.md
+
 ## 2026-12-19: 0.5.2b, Per draw and the flicker test code removed (run032)
 
 - run032 (0.5.2a): controls wrong on screen 2 of 4 checks; fixed texture right 24 of 24; own slots wrong

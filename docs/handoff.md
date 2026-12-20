@@ -2,7 +2,7 @@
 
 This document is for a fresh Claude session that has only this file and the repo. Read it fully,
 then `CLAUDE.md`, then the top of `docs/progress-log.md` (newest first). Everything below was true
-on 2026-12-19 (0.5.2b).
+on 2026-12-19 (0.5.2c).
 
 ## What this is
 
@@ -469,12 +469,46 @@ Ruled out: #1 to #9, #11 to #16, #18 to #24 (as listed above). #10 or #17 is whe
 draws read from their textures (flat UI: right 24 of 24 in run031). #17 is the strongest reading (run032).
 Not fixed without a wait; settled on Per draw.
 
+### 0.5.2c: what keeps Per draw from flickering (review of 0.5.1w to 0.5.2b)
+
+The stop line rested on "Per draw's own set makes the GPU wait, so a UI-only Per draw is the same as
+run026's Primitives wait before UI draws". The numbers argue against it: run026 waited before only
+the UI and text draws (70 to 108 a picture) and was 15 to 30% late in many 5 s windows; Per draw binds
+before every draw (150 to 300 a picture) and was 3.0% late in run029. So Per draw's bind is likely not
+a full wait. Two candidates for what protects it:
+- Candidate 1, the texture numbers: deko3d writes a draw's texture handles into its driver constant
+  buffer (dkCmdBufBindTextures, LoadConstbufData, source/cmd_bind_common.cpp). Under Shared they change
+  every draw, under Per draw they are always 0 to 3. Fits flat UI right, fixed stand-in texture right,
+  own slots wrong, fix 3 (fresh uniforms) failing. Bindless textures were the first idea for a fix,
+  but the shader pack is copied finished from the official 0.5.0 nro (local_build.sh step 7), so the
+  pack's shaders cannot be changed
+- Candidate 2, the bind itself: binding a set refreshes the texture side in a way lighter than a
+  Primitives wait. Fits old GPU test 10 ("Shared: rebind" stopped the flicker on the title screen with
+  the numbers still changing; 10 s, never timed)
+Crash note: in libnx a full gpfifo fails in nvGpuChannelAppendEntry (inside submitCommands), not in
+Queue::flush, so the 0.5.1y crash in Queue::flush more likely followed an earlier GPU fault. The check
+is gone, so this only matters if it comes back (log the queue's error state then).
+
+0.5.2c adds three choices to the Texture bindings row (g_ui_mode, saved as texbind7, default Per draw):
+"Shared, UI rebind" (the shared set bound again before each UI and text draw), "Shared, UI own set"
+(UI and text draws bound exactly as Per draw), "Shared, rebind all" (old test 10). UI and text draws:
+lighting off and every enabled texture from main memory or none (the set run026's wait fixed). The
+5 s report adds a "Shared variant" line.
+
 ## Next step
 
-Speed under Per draw. Get a Per draw run at stock clocks over the busy spots (water, crowded overworld)
-first and build from its numbers: per draw GPU time, recording time per draw, the CPU split, late
-pictures. Known before: run022's split (GPU draws 43%, recording draws 22%, reading command lists 10%,
-screen steps 9%), about 55 to 60 us of GPU time per draw at 460 MHz, and busy scenes GPU bound.
+Alec's 0.5.2c session: each Texture bindings choice at a spot that flickers (file select "New file",
+title menu) and at a busy spot, Per draw at the same busy spot. Then:
+- UI rebind stops the flicker: candidate 2; keep it if its late pictures are near Shared's
+- Only UI own set stops it: candidate 1; keep it if faster than Per draw
+- Rebind all stops it but neither UI choice does: compare its speed with Per draw
+- None: Per draw stays; next is speed under Per draw (below)
+
+Speed under Per draw (if it stays): get a Per draw run at stock clocks over the busy spots (water,
+crowded overworld) first and build from its numbers: per draw GPU time, recording time per draw, the
+CPU split, late pictures. Known before: run022's split (GPU draws 43%, recording draws 22%, reading
+command lists 10%, screen steps 9%), about 55 to 60 us of GPU time per draw at 460 MHz, and busy
+scenes GPU bound.
 
 ## Touch menus: what other ports do (researched Dec 2026)
 
